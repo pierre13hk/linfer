@@ -27,7 +27,7 @@ pub struct Tokenizer {
     /// Token id -> symbol. Inverse of `vocab`.
     id_to_token: Vec<String>,
     /// Pair of adjacent symbols -> merge rank. Lower rank = merged first.
-    merges: HashMap<(String, String), usize>,
+    merges : HashMap<(String, String), usize>,
     pattern: Regex,
 }
 
@@ -73,7 +73,20 @@ impl Tokenizer {
     pub fn encode(&self, text: &str) -> Vec<u32> {
         // TODO: pre_tokenize, then for each piece: byte-level map -> bpe -> vocab lookup.
         let _ = text;
-        todo!("encode")
+        let blvlm = bytes_to_unicode();
+        let mut pre = self.pre_tokenize(text);
+        let mut byte_lvl_mapped = Vec::<String>::new();
+        for i in 0..pre.len() {
+            let mut s = String::new();
+            let piece: &String= pre.get(i).unwrap();
+            for b in piece.bytes() {
+                s.push(blvlm[b as usize]);
+            }
+            let mut bpe = self.bpe(&s);
+            byte_lvl_mapped.append(&mut bpe);
+        }
+        let res: Vec<u32>= byte_lvl_mapped.iter().map(|e| self.vocab[e]).collect();
+        res
     }
 
     pub fn decode(&self, ids: &[u32]) -> String {
@@ -120,8 +133,27 @@ impl Tokenizer {
     /// Start with one symbol per char, then repeatedly merge the adjacent pair
     /// with the lowest rank in `self.merges` until no pair is mergeable.
     fn bpe(&self, piece: &str) -> Vec<String> {
-        let _ = piece;
-        todo!("bpe")
+        let mut symbols: Vec<String> = piece.chars().map(String::from).collect();
+
+        loop {
+            // Find the adjacent pair with the lowest merge rank (ties -> leftmost).
+            let best = symbols
+                .windows(2)
+                .enumerate()
+                .filter_map(|(i, pair)| {
+                    let key = (pair[0].clone(), pair[1].clone());
+                    self.merges.get(&key).map(|&rank| (rank, i))
+                })
+                .min();
+
+            let Some((_, i)) = best else { break };
+
+            // Fuse symbols[i] and symbols[i + 1] into one.
+            let right = symbols.remove(i + 1);
+            symbols[i].push_str(&right);
+        }
+
+        symbols
     }
 }
 
