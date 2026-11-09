@@ -27,7 +27,7 @@ pub struct Tokenizer {
     /// Token id -> symbol. Inverse of `vocab`.
     id_to_token: Vec<String>,
     /// Pair of adjacent symbols -> merge rank. Lower rank = merged first.
-    merges : HashMap<(String, String), usize>,
+    merges: HashMap<(String, String), usize>,
     pattern: Regex,
 }
 
@@ -36,7 +36,8 @@ impl Tokenizer {
     pub fn from_dir(dir: &Path) -> Result<Self> {
         let vocab_path = dir.join("vocab.json");
         let vocab: HashMap<String, u32> = serde_json::from_slice(
-            &std::fs::read(&vocab_path).with_context(|| format!("reading {}", vocab_path.display()))?,
+            &std::fs::read(&vocab_path)
+                .with_context(|| format!("reading {}", vocab_path.display()))?,
         )?;
 
         let mut id_to_token = vec![String::new(); vocab.len()];
@@ -72,27 +73,43 @@ impl Tokenizer {
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
         // TODO: pre_tokenize, then for each piece: byte-level map -> bpe -> vocab lookup.
-        let _ = text;
         let blvlm = bytes_to_unicode();
-        let mut pre = self.pre_tokenize(text);
+        let pre = self.pre_tokenize(text);
         let mut byte_lvl_mapped = Vec::<String>::new();
         for i in 0..pre.len() {
             let mut s = String::new();
-            let piece: &String= pre.get(i).unwrap();
+            let piece: &String = pre.get(i).unwrap();
             for b in piece.bytes() {
                 s.push(blvlm[b as usize]);
             }
             let mut bpe = self.bpe(&s);
             byte_lvl_mapped.append(&mut bpe);
         }
-        let res: Vec<u32>= byte_lvl_mapped.iter().map(|e| self.vocab[e]).collect();
+        let res: Vec<u32> = byte_lvl_mapped.iter().map(|e| self.vocab[e]).collect();
         res
     }
 
     pub fn decode(&self, ids: &[u32]) -> String {
         // TODO: ids -> symbols -> chars -> bytes (inverse of bytes_to_unicode) -> UTF-8.
-        let _ = ids;
-        todo!("decode")
+        let b2u = bytes_to_unicode();
+        let mut b2u_reversed = HashMap::<char, u8>::new();
+        for (i, ch) in b2u.iter().enumerate() {
+            b2u_reversed.insert(*ch, i as u8);
+        }
+        let mut res = Vec::<u8>::new();
+        for i in ids {
+            let symbol = self
+                .id_to_token
+                .get(*i as usize)
+                .expect("token id out of vocab range");
+            for c in symbol.chars() {
+                let utf8 = b2u_reversed
+                    .get(&c)
+                    .expect("failed to find char in bytes_to_unicode in decode");
+                res.push(*utf8);
+            }
+        }
+        String::from_utf8(res).unwrap()
     }
 
     /// Splits text into pieces that BPE never merges across.
@@ -104,7 +121,7 @@ impl Tokenizer {
         let mut res = Vec::<String>::new();
         let mut curr = String::new();
         for c in text.chars() {
-            if c.is_numeric(){
+            if c.is_numeric() {
                 if curr.len() > 0 {
                     res.push(curr.clone());
                 }
@@ -235,7 +252,7 @@ mod tests {
             ("", &[]),
         ];
         for (text, expected) in cases {
-            assert_eq!(ours.pre_tokenize(text), *expected , "text: {text:?}");
+            assert_eq!(ours.pre_tokenize(text), *expected, "text: {text:?}");
         }
     }
 
@@ -243,7 +260,11 @@ mod tests {
     async fn pre_tokenize_matches_reference() {
         let (ours, reference) = tokenizers().await;
         for text in SAMPLES {
-            assert_eq!(ours.pre_tokenize(text), reference_pieces(&reference, text), "text: {text:?}");
+            assert_eq!(
+                ours.pre_tokenize(text),
+                reference_pieces(&reference, text),
+                "text: {text:?}"
+            );
         }
     }
 
@@ -271,7 +292,11 @@ mod tests {
         let (ours, reference) = tokenizers().await;
         for text in SAMPLES {
             let ids = reference.encode(*text, false).unwrap().get_ids().to_vec();
-            assert_eq!(ours.decode(&ids), reference.decode(&ids, false).unwrap(), "text: {text:?}");
+            assert_eq!(
+                ours.decode(&ids),
+                reference.decode(&ids, false).unwrap(),
+                "text: {text:?}"
+            );
         }
     }
 }
