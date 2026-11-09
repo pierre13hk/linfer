@@ -109,7 +109,7 @@ impl Tokenizer {
                 res.push(*utf8);
             }
         }
-        String::from_utf8(res).unwrap()
+        String::from_utf8_lossy(&res).into_owned()
     }
 
     /// Splits text into pieces that BPE never merges across.
@@ -210,7 +210,23 @@ mod tests {
         "emoji 🦀🚀 and CJK 你好世界",
         "fn main() { println!(\"{}\", x + 1); }",
         "",
+        " ",
+        "\n",
+        "a",
+        "7",
+        "a  b   c",
+        "   \n  x",
+        "trailing whitespace  \n",
+        "abc123def",
+        "1,000,000.50",
+        "SHOUTING: I'LL DO IT, DON'T",
+        "😀",
+        "ZWJ family 👨‍👩‍👧",
+        "\u{0}control\u{7f}bytes",
     ];
+
+    /// Multi-byte chars whose tokens can split mid-character.
+    const MULTIBYTE: &[&str] = &["😀🦀", "你好世界", "naïve café", "👨‍👩‍👧"];
 
     async fn tokenizers() -> (Tokenizer, tokenizers::Tokenizer) {
         let dir = load_model(MODEL).await.unwrap();
@@ -297,6 +313,38 @@ mod tests {
                 reference.decode(&ids, false).unwrap(),
                 "text: {text:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn decode_inverts_encode() {
+        let (ours, _) = tokenizers().await;
+        for text in SAMPLES.iter().chain(MULTIBYTE) {
+            assert_eq!(ours.decode(&ours.encode(text)), *text, "text: {text:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn decode_of_no_ids_is_empty() {
+        let (ours, _) = tokenizers().await;
+        assert_eq!(ours.decode(&[]), "");
+    }
+
+    /// Every prefix of the ids, as during streaming generation: a prefix can end
+    /// mid-character, which must be replaced with U+FFFD rather than panic.
+    #[tokio::test]
+    async fn decode_of_partial_character_matches_reference() {
+        let (ours, reference) = tokenizers().await;
+        for text in MULTIBYTE {
+            let ids = reference.encode(*text, false).unwrap().get_ids().to_vec();
+            for end in 0..=ids.len() {
+                let prefix = &ids[..end];
+                assert_eq!(
+                    ours.decode(prefix),
+                    reference.decode(prefix, false).unwrap(),
+                    "text: {text:?}, ids: {prefix:?}"
+                );
+            }
         }
     }
 }
