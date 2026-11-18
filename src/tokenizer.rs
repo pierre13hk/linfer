@@ -197,7 +197,7 @@ fn bytes_to_unicode() -> [char; 256] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MODEL, load_model};
+    use crate::{MODEL, download_model};
 
     const SAMPLES: &[&str] = &[
         "Hello, world!",
@@ -229,7 +229,7 @@ mod tests {
     const MULTIBYTE: &[&str] = &["😀🦀", "你好世界", "naïve café", "👨‍👩‍👧"];
 
     async fn tokenizers() -> (Tokenizer, tokenizers::Tokenizer) {
-        let dir = load_model(MODEL).await.unwrap();
+        let dir = download_model(MODEL).await.unwrap();
         let ours = Tokenizer::from_dir(&dir).unwrap();
         let reference = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
         (ours, reference)
