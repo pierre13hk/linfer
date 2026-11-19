@@ -1728,6 +1728,7 @@ dependencies = [
  "memmap",
  "memmap2",
  "safetensors",
+ "serde",
  "serde_json",
  "tokenizers 0.23.2",
  "tokio",

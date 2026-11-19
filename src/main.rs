@@ -1,7 +1,9 @@
 mod error;
+mod model;
 mod tokenizer;
 
 use crate::error::Result;
+use crate::model::{Config, Embedding};
 use crate::tokenizer::Tokenizer;
 use anyhow::{Context, Ok};
 use memmap::{Mmap, MmapOptions};
