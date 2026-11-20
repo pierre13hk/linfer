@@ -1,6 +1,8 @@
-use safetensors::SafeTensors;
+use half::bf16;
+use safetensors::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 use serde_json;
+use std::mem::size_of;
 use std::{fs::File, path::Path};
 
 use crate::error::Result;
@@ -28,14 +30,36 @@ impl Config {
     }
 }
 
-/// Token id -> vector lookup table: `model.embed_tokens.weight`, shape `[vocab_size, hidden_size]`.
+/// Token id -> vector lookup table: `model.embed_tokens.weight`, sha:pe `[vocab_size, hidden_size]`.
 pub struct Embedding {
     // TODO: the weights, and whatever you need to index them.
+    pub lookup_table: Vec<Vec<bf16>>,
 }
 
 impl Embedding {
     pub fn from_safetensors(tensors: &SafeTensors, config: &Config) -> Result<Self> {
-        todo!()
+        let tensor = tensors
+            .tensor("model.embed_tokens.weight")
+            .expect("failed to get embedding tensor");
+        if tensor.dtype() != Dtype::BF16 {
+            panic!("only bf16 please :/")
+        }
+        let tensor_data = tensor.data();
+        let tensor_shape = tensor.shape();
+        let vocab_sz = tensor_shape[0];
+        let hidden_sz = tensor_shape[1];
+        let vocab_elem_sz = hidden_sz * size_of::<bf16>();
+        let mut lookup_table = Vec::<Vec<bf16>>::new();
+        for i in 0..vocab_sz {
+            let start = i * vocab_elem_sz;
+            let raw_data = &tensor_data[start..start + vocab_elem_sz];
+            let mut vocab_word_embedding = Vec::<bf16>::new();
+            for byte_pair in raw_data.as_chunks::<2>().0 {
+                vocab_word_embedding.push(bf16::from_le_bytes(*byte_pair));
+            }
+            lookup_table.push(vocab_word_embedding);
+        }
+        Ok(Embedding { lookup_table })
     }
 
     /// One row per id, flattened row-major: `ids.len() * hidden_size` floats.
@@ -88,6 +112,48 @@ mod tests {
             .unwrap()
             .to_vec1()
             .unwrap()
+    }
+
+    /// One row of `lookup_table`, upcast to f32 for comparison.
+    fn row_as_f32(embedding: &Embedding, id: usize) -> Vec<f32> {
+        embedding.lookup_table[id]
+            .iter()
+            .map(|x| x.to_f32())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn from_safetensors_loads_every_row_at_full_width() {
+        let (embedding, config) = ours(&model_dir().await);
+        assert_eq!(embedding.lookup_table.len(), config.vocab_size);
+        for (id, row) in embedding.lookup_table.iter().enumerate() {
+            assert_eq!(row.len(), config.hidden_size, "row {id}");
+        }
+    }
+
+    /// The file's first bytes are `f1 bd e4 3c 45 3d`: little-endian bf16
+    /// 0xbdf1, 0x3ce4, 0x3d45. Big-endian decoding would give ~1e30 magnitudes.
+    #[tokio::test]
+    async fn from_safetensors_decodes_first_values_little_endian() {
+        let (embedding, _) = ours(&model_dir().await);
+        assert_eq!(
+            row_as_f32(&embedding, 0)[..3],
+            [-0.11767578125, 0.02783203125, 0.048095703125]
+        );
+    }
+
+    /// Rows 1 and the last row catch a wrong row stride or offset.
+    #[tokio::test]
+    async fn from_safetensors_rows_match_reference() {
+        let dir = model_dir().await;
+        let (embedding, config) = ours(&dir);
+        for id in [0, 1, config.vocab_size - 1] {
+            assert_eq!(
+                row_as_f32(&embedding, id),
+                reference_forward(&dir, &[id as u32]),
+                "row {id}"
+            );
+        }
     }
 
     #[tokio::test]
