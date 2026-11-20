@@ -33,7 +33,7 @@ impl Config {
 /// Token id -> vector lookup table: `model.embed_tokens.weight`, sha:pe `[vocab_size, hidden_size]`.
 pub struct Embedding {
     // TODO: the weights, and whatever you need to index them.
-    pub lookup_table: Vec<Vec<bf16>>,
+    pub lookup_table: Vec<Vec<f32>>,
 }
 
 impl Embedding {
@@ -49,13 +49,13 @@ impl Embedding {
         let vocab_sz = tensor_shape[0];
         let hidden_sz = tensor_shape[1];
         let vocab_elem_sz = hidden_sz * size_of::<bf16>();
-        let mut lookup_table = Vec::<Vec<bf16>>::new();
+        let mut lookup_table = Vec::<Vec<f32>>::new();
         for i in 0..vocab_sz {
             let start = i * vocab_elem_sz;
             let raw_data = &tensor_data[start..start + vocab_elem_sz];
-            let mut vocab_word_embedding = Vec::<bf16>::new();
+            let mut vocab_word_embedding = Vec::<f32>::new();
             for byte_pair in raw_data.as_chunks::<2>().0 {
-                vocab_word_embedding.push(bf16::from_le_bytes(*byte_pair));
+                vocab_word_embedding.push(bf16::from_le_bytes(*byte_pair).to_f32());
             }
             lookup_table.push(vocab_word_embedding);
         }
@@ -64,7 +64,13 @@ impl Embedding {
 
     /// One row per id, flattened row-major: `ids.len() * hidden_size` floats.
     pub fn forward(&self, ids: &[u32]) -> Vec<f32> {
-        todo!()
+        let mut res = Vec::new();
+        for id in ids {
+            let i = *id as usize;
+            res.extend(self.lookup_table[i].iter().cloned());
+        }
+
+        res
     }
 }
 
@@ -114,14 +120,6 @@ mod tests {
             .unwrap()
     }
 
-    /// One row of `lookup_table`, upcast to f32 for comparison.
-    fn row_as_f32(embedding: &Embedding, id: usize) -> Vec<f32> {
-        embedding.lookup_table[id]
-            .iter()
-            .map(|x| x.to_f32())
-            .collect()
-    }
-
     #[tokio::test]
     async fn from_safetensors_loads_every_row_at_full_width() {
         let (embedding, config) = ours(&model_dir().await);
@@ -137,7 +135,7 @@ mod tests {
     async fn from_safetensors_decodes_first_values_little_endian() {
         let (embedding, _) = ours(&model_dir().await);
         assert_eq!(
-            row_as_f32(&embedding, 0)[..3],
+            embedding.lookup_table[0][..3],
             [-0.11767578125, 0.02783203125, 0.048095703125]
         );
     }
@@ -149,11 +147,27 @@ mod tests {
         let (embedding, config) = ours(&dir);
         for id in [0, 1, config.vocab_size - 1] {
             assert_eq!(
-                row_as_f32(&embedding, id),
+                embedding.lookup_table[id],
                 reference_forward(&dir, &[id as u32]),
                 "row {id}"
             );
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "only bf16")]
+    fn from_safetensors_rejects_non_bf16() {
+        let bytes = [0u8; 2 * 3 * 4];
+        let view = safetensors::tensor::TensorView::new(Dtype::F32, vec![2, 3], &bytes).unwrap();
+        let file = safetensors::serialize([(EMBED_TOKENS, view)], None).unwrap();
+        let tensors = SafeTensors::deserialize(&file).unwrap();
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "hidden_size": 3, "vocab_size": 2, "num_hidden_layers": 1,
+            "num_attention_heads": 1, "num_key_value_heads": 1, "intermediate_size": 1,
+            "rms_norm_eps": 1e-5, "rope_theta": 10000.0, "tie_word_embeddings": true,
+        }))
+        .unwrap();
+        let _ = Embedding::from_safetensors(&tensors, &config);
     }
 
     #[tokio::test]
@@ -214,7 +228,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic]
+    #[should_panic(expected = "index out of bounds")]
     async fn forward_panics_on_id_out_of_vocab() {
         let (embedding, config) = ours(&model_dir().await);
         embedding.forward(&[config.vocab_size as u32]);
