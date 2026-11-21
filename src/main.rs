@@ -1,6 +1,7 @@
 mod error;
 mod model;
 mod tokenizer;
+mod utils;
 
 use crate::error::Result;
 use crate::model::{Config, Embedding};

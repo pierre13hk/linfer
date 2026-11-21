@@ -1,3 +1,4 @@
+use candle_core::safetensors::load;
 use half::bf16;
 use safetensors::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
@@ -6,6 +7,7 @@ use std::mem::size_of;
 use std::{fs::File, path::Path};
 
 use crate::error::Result;
+use crate::utils::load_tensor;
 
 /// Hyperparameters from the model's `config.json`.
 #[derive(Debug, Serialize, Deserialize)]
@@ -38,28 +40,11 @@ pub struct Embedding {
 
 impl Embedding {
     pub fn from_safetensors(tensors: &SafeTensors, config: &Config) -> Result<Self> {
-        let tensor = tensors
-            .tensor("model.embed_tokens.weight")
-            .expect("failed to get embedding tensor");
-        if tensor.dtype() != Dtype::BF16 {
-            panic!("only bf16 please :/")
-        }
-        let tensor_data = tensor.data();
-        let tensor_shape = tensor.shape();
-        let vocab_sz = tensor_shape[0];
-        let hidden_sz = tensor_shape[1];
-        let vocab_elem_sz = hidden_sz * size_of::<bf16>();
-        let mut lookup_table = Vec::<Vec<f32>>::new();
-        for i in 0..vocab_sz {
-            let start = i * vocab_elem_sz;
-            let raw_data = &tensor_data[start..start + vocab_elem_sz];
-            let mut vocab_word_embedding = Vec::<f32>::new();
-            for byte_pair in raw_data.as_chunks::<2>().0 {
-                vocab_word_embedding.push(bf16::from_le_bytes(*byte_pair).to_f32());
-            }
-            lookup_table.push(vocab_word_embedding);
-        }
-        Ok(Embedding { lookup_table })
+        let name = "model.embed_tokens.weight";
+        let weights = load_tensor(tensors, &name)?;
+        Ok(Embedding {
+            lookup_table: weights,
+        })
     }
 
     /// One row per id, flattened row-major: `ids.len() * hidden_size` floats.
