@@ -11,8 +11,17 @@ pub fn load_tensor(tensors: &SafeTensors, tensor_name: &str) -> Result<Vec<Vec<f
     }
     let tensor_data = tensor.data();
     let tensor_shape = tensor.shape();
-    let vocab_sz = tensor_shape[0];
-    let hidden_sz = tensor_shape[1];
+    // todo, manage different shaped tensors other than [1, x], [2, x]?
+    let mut vocab_sz = 1;
+    let mut hidden_sz = tensor_shape[0];
+    if tensor_shape.len()  == 1 {
+        vocab_sz = 1;
+        hidden_sz = tensor_shape[0];
+    } else {
+        vocab_sz = tensor_shape[0];
+        hidden_sz = tensor_shape[1];
+
+    }
     let vocab_elem_sz = hidden_sz * size_of::<bf16>();
     let mut vec_data = Vec::<Vec<f32>>::new();
     for i in 0..vocab_sz {
