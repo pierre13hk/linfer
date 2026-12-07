@@ -7,7 +7,7 @@ use std::mem::size_of;
 use std::{fs::File, path::Path};
 
 use crate::error::Result;
-use crate::utils::load_tensor;
+use crate::utils::{load_tensor};
 
 /// Hyperparameters from the model's `config.json`.
 #[derive(Debug, Serialize, Deserialize)]
@@ -147,6 +147,56 @@ impl Linear {
             }
             res
         }
+    }
+}
+
+/// SiLU (a.k.a. swish), elementwise: `silu(x) = x * sigmoid(x) = x / (1 + e^-x)`.
+///
+/// Same length as `x`.
+pub fn silu(x: &[f32]) -> Vec<f32> {
+    let mut res = Vec::<f32>::new();
+    for i in 0..x.len() {
+        let e = x[i];
+        res.push(e / (1.0 + (-e).exp()));
+    }
+    res
+}
+
+/// The feed-forward half of a decoder layer (SwiGLU):
+///
+/// `out = down_proj(silu(gate_proj(x)) * up_proj(x))`
+///
+/// gate and up widen `hidden_size` -> `intermediate_size`, the `*` is elementwise,
+/// down narrows back to `hidden_size`.
+pub struct Mlp {
+    gate_proj: Linear,
+    up_proj: Linear,
+    down_proj: Linear,
+}
+
+impl Mlp {
+    /// Loads `{prefix}.gate_proj.weight`, `{prefix}.up_proj.weight` and `{prefix}.down_proj.weight`,
+    /// e.g. `prefix = "model.layers.0.mlp"`.
+    pub fn from_safetensors(tensors: &SafeTensors, prefix: &str) -> Result<Self> {
+        let load = |proj: &str| Linear::from_safetensors(tensors, &format!("{prefix}.{proj}.weight"));
+        Ok(Mlp {
+            gate_proj: load("gate_proj")?,
+            up_proj: load("up_proj")?,
+            down_proj: load("down_proj")?,
+        })
+    }
+
+    /// `x` is rows of `hidden_size`, flattened row-major. Same length as `x`.
+    /// Panics if `x.len()` is not a multiple of `hidden_size`.
+    pub fn forward(&self, x: &[f32]) -> Vec<f32> {
+        // Both are rows of `intermediate_size`, in the same order.
+        let gate = silu(&self.gate_proj.forward(x));
+        let up = self.up_proj.forward(x);
+        let mut act = Vec::<f32>::new();
+        for i in 0..gate.len() {
+            act.push(gate[i] * up[i]);
+        }
+        self.down_proj.forward(&act)
     }
 }
 
@@ -618,5 +668,232 @@ mod tests {
         let q_proj = Linear::from_safetensors(&tensors, name).unwrap();
         let expected = reference_linear(&dir, name, &x);
         assert_close(&q_proj.forward(&x), &expected, 1e-4);
+    }
+
+    // ---- silu ----
+
+    const SILU_1: f32 = 0.731_058_6; // 1 * sigmoid(1)
+    const SILU_2: f32 = 1.761_594_2; // 2 * sigmoid(2)
+
+    #[test]
+    fn silu_of_zero_is_zero() {
+        assert_eq!(silu(&[0.0]), [0.0]);
+    }
+
+    #[test]
+    fn silu_matches_hand_computed_values() {
+        assert_close(
+            &silu(&[1.0, 2.0, 0.5]),
+            &[SILU_1, SILU_2, 0.311_229_68],
+            1e-6,
+        );
+    }
+
+    /// Unlike ReLU, negative inputs give small negative outputs: silu(-1) = -sigmoid(-1).
+    #[test]
+    fn silu_of_negative_input_is_slightly_negative() {
+        assert_close(
+            &silu(&[-1.0, -2.0]),
+            &[-0.268_941_43, -0.238_405_84],
+            1e-6,
+        );
+    }
+
+    /// sigmoid saturates: silu(x) -> x for large x, -> 0 for very negative x.
+    /// A formula that overflows e^x or e^-x to infinity gives NaN at one of these.
+    #[test]
+    fn silu_saturates_at_extremes_without_nan() {
+        assert_close(&silu(&[100.0, -100.0]), &[100.0, 0.0], 1e-6);
+    }
+
+    #[test]
+    fn silu_is_elementwise_and_keeps_length() {
+        assert_close(
+            &silu(&[1.0, 0.0, 2.0, 1.0]),
+            &[SILU_1, 0.0, SILU_2, SILU_1],
+            1e-6,
+        );
+    }
+
+    #[test]
+    fn silu_of_nothing_is_empty() {
+        assert!(silu(&[]).is_empty());
+    }
+
+    #[test]
+    fn silu_matches_reference() {
+        let x = wavy_input(4, 50)
+            .iter()
+            .map(|v| v * 8.0)
+            .collect::<Vec<f32>>();
+        let expected: Vec<f32> = Tensor::from_slice(&x, x.len(), &Device::Cpu)
+            .unwrap()
+            .silu()
+            .unwrap()
+            .to_vec1()
+            .unwrap();
+        assert_close(&silu(&x), &expected, 1e-5);
+    }
+
+    // ---- Mlp ----
+
+    /// An Mlp built from an in-memory safetensors file with prefix `mlp`. Each weight is given
+    /// as `[out_features, in_features]` rows: gate and up are `[intermediate, hidden]`,
+    /// down is `[hidden, intermediate]`. Weights used here are exact in bf16.
+    fn tiny_mlp(gate: &[&[f32]], up: &[&[f32]], down: &[&[f32]]) -> Mlp {
+        fn bytes(rows: &[&[f32]]) -> Vec<u8> {
+            rows.iter()
+                .flat_map(|row| row.iter())
+                .flat_map(|w| bf16::from_f32(*w).to_le_bytes())
+                .collect()
+        }
+        let (gate_bytes, up_bytes, down_bytes) = (bytes(gate), bytes(up), bytes(down));
+        let view = |rows: &[&[f32]], bytes| {
+            let shape = vec![rows.len(), rows[0].len()];
+            safetensors::tensor::TensorView::new(Dtype::BF16, shape, bytes).unwrap()
+        };
+        let file = safetensors::serialize(
+            [
+                ("mlp.gate_proj.weight", view(gate, &gate_bytes)),
+                ("mlp.up_proj.weight", view(up, &up_bytes)),
+                ("mlp.down_proj.weight", view(down, &down_bytes)),
+            ],
+            None,
+        )
+        .unwrap();
+        let tensors = SafeTensors::deserialize(&file).unwrap();
+        Mlp::from_safetensors(&tensors, "mlp").unwrap()
+    }
+
+    /// candle's Linear + silu, weights upcast to f32, run on our f32 input.
+    fn reference_mlp(dir: &PathBuf, prefix: &str, x: &[f32]) -> Vec<f32> {
+        let device = Device::Cpu;
+        let tensors = unsafe {
+            candle_core::safetensors::MmapedSafetensors::new(dir.join("model.safetensors"))
+        }
+        .unwrap();
+        let linear = |proj: &str| {
+            let weight = tensors
+                .load(&format!("{prefix}.{proj}.weight"), &device)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap();
+            candle_nn::Linear::new(weight, None)
+        };
+        let (gate, up, down) = (linear("gate_proj"), linear("up_proj"), linear("down_proj"));
+        let hidden_size = gate.weight().dim(1).unwrap();
+        let x = Tensor::from_slice(x, (x.len() / hidden_size, hidden_size), &device).unwrap();
+        let act = (gate.forward(&x).unwrap().silu().unwrap() * up.forward(&x).unwrap()).unwrap();
+        down.forward(&act)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1()
+            .unwrap()
+    }
+
+    /// gate = 1, up = 2, x = 1: silu(1) * 2 ≈ 1.462.
+    /// silu on the up branch instead gives 1 * silu(2) ≈ 1.762; silu on neither gives 2.
+    #[test]
+    fn mlp_applies_silu_to_the_gate_branch_only() {
+        let mlp = tiny_mlp(&[&[1.0]], &[&[2.0]], &[&[1.0]]);
+        assert_close(&mlp.forward(&[1.0]), &[SILU_1 * 2.0], 1e-6);
+    }
+
+    /// gate = 0 gives silu(0) = 0, which zeroes the product whatever up says.
+    /// Adding the branches instead of multiplying gives 15.
+    #[test]
+    fn mlp_closed_gate_blocks_the_up_branch() {
+        let mlp = tiny_mlp(&[&[0.0]], &[&[5.0]], &[&[1.0]]);
+        assert_eq!(mlp.forward(&[3.0]), [0.0]);
+    }
+
+    /// intermediate = 2: activations are [silu(1) * 1, silu(1) * 2], and down = [1, 1] sums them.
+    #[test]
+    fn mlp_down_proj_combines_intermediate_units() {
+        let mlp = tiny_mlp(&[&[1.0], &[1.0]], &[&[1.0], &[2.0]], &[&[1.0, 1.0]]);
+        assert_close(&mlp.forward(&[1.0]), &[SILU_1 * 3.0], 1e-6);
+    }
+
+    /// Same activations as above, but down = [1, -1]: the units are multiplied pairwise
+    /// (gate_i with up_i), not crossed, so the result is silu(1) * (1 - 2).
+    #[test]
+    fn mlp_pairs_gate_and_up_units_elementwise() {
+        let mlp = tiny_mlp(&[&[1.0], &[0.0]], &[&[1.0], &[2.0]], &[&[1.0, -1.0]]);
+        assert_close(&mlp.forward(&[1.0]), &[SILU_1], 1e-6);
+    }
+
+    /// hidden = 2, intermediate = 3: the output is as wide as the input, not as the middle.
+    #[test]
+    fn mlp_output_has_hidden_size_width() {
+        let wide: &[&[f32]] = &[&[1.0, 0.0], &[0.0, 1.0], &[1.0, 1.0]];
+        let mlp = tiny_mlp(wide, wide, &[&[1.0, 0.0, 0.0], &[0.0, 1.0, 0.0]]);
+        assert_eq!(mlp.forward(&[1.0, 2.0, 3.0, 4.0]).len(), 4);
+    }
+
+    /// All weights 1, so each row maps x -> silu(x) * x.
+    #[test]
+    fn mlp_transforms_each_row_independently() {
+        let mlp = tiny_mlp(&[&[1.0]], &[&[1.0]], &[&[1.0]]);
+        assert_close(
+            &mlp.forward(&[1.0, 2.0, 0.0]),
+            &[SILU_1, SILU_2 * 2.0, 0.0],
+            1e-6,
+        );
+    }
+
+    #[test]
+    fn mlp_of_no_rows_is_empty() {
+        let mlp = tiny_mlp(&[&[1.0]], &[&[1.0]], &[&[1.0]]);
+        assert!(mlp.forward(&[]).is_empty());
+    }
+
+    #[test]
+    #[should_panic]
+    fn mlp_panics_on_partial_row() {
+        let wide: &[&[f32]] = &[&[1.0, 0.0], &[0.0, 1.0], &[1.0, 1.0]];
+        let mlp = tiny_mlp(wide, wide, &[&[1.0, 0.0, 0.0], &[0.0, 1.0, 0.0]]);
+        mlp.forward(&[1.0, 2.0, 3.0]);
+    }
+
+    /// embed -> post_attention_layernorm -> mlp on the prompt. The real input also has the
+    /// attention output added in, but this has the right shape and scale.
+    #[tokio::test]
+    async fn mlp_matches_reference_on_normed_prompt() {
+        let dir = model_dir().await;
+        let (embedding, config) = ours(&dir);
+        let ids = Tokenizer::from_dir(&dir)
+            .unwrap()
+            .encode("The capital of France is");
+
+        let mmap = mmap_model(&dir).unwrap();
+        let tensors = SafeTensors::deserialize(&mmap).unwrap();
+        let norm = RmsNorm::from_safetensors(
+            &tensors,
+            "model.layers.0.post_attention_layernorm.weight",
+            &config,
+        )
+        .unwrap();
+        let x = norm.forward(&embedding.forward(&ids));
+
+        let prefix = "model.layers.0.mlp";
+        let mlp = Mlp::from_safetensors(&tensors, prefix).unwrap();
+        let out = mlp.forward(&x);
+        assert_eq!(out.len(), x.len());
+        assert_close(&out, &reference_mlp(&dir, prefix, &x), 1e-3);
+    }
+
+    /// The last layer on a synthetic input: checks the prefix selects that layer's weights.
+    #[tokio::test]
+    async fn mlp_loads_last_layer_by_prefix() {
+        let dir = model_dir().await;
+        let config = Config::from_dir(&dir).unwrap();
+        let mmap = mmap_model(&dir).unwrap();
+        let tensors = SafeTensors::deserialize(&mmap).unwrap();
+
+        let prefix = format!("model.layers.{}.mlp", config.num_hidden_layers - 1);
+        let mlp = Mlp::from_safetensors(&tensors, &prefix).unwrap();
+        let x = wavy_input(3, config.hidden_size);
+        assert_close(&mlp.forward(&x), &reference_mlp(&dir, &prefix, &x), 1e-3);
     }
 }
