@@ -200,6 +200,121 @@ impl Mlp {
     }
 }
 
+// ---- Attention, step 1: one head, no mask ----
+
+/// Softmax over each `width`-wide row of `x`: `out_j = e^{x_j} / sum_k e^{x_k}`.
+///
+/// Every row of the result is non-negative and sums to 1. Same length as `x`.
+/// A `-inf` score must come out as weight 0 (the causal mask relies on it), and
+/// large scores must not overflow to NaN.
+pub fn softmax(x: &[f32], width: usize) -> Vec<f32> {
+    let mut res = Vec::<f32>::new();
+    let row_count = x.len() / width;
+    for i in 0..row_count {
+        let start = i * width;
+        let end = (i + 1) * width;
+        let max = x[start..end].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0;
+        for j in start..end {
+            sum = sum + (x[j] - max).exp();
+        }
+        for j in start..end {
+            res.push(x[j].exp() / sum);
+        } 
+    }
+    res
+}
+
+/// Scaled dot-product attention for ONE head.
+///
+/// `q`, `k` and `v` are each `n` rows of `head_dim`, flattened row-major; row `i` belongs
+/// to token `i`. Returns `n` rows of `head_dim`:
+///
+/// ```text
+/// scores[i][j]  = (q_i · k_j) / sqrt(head_dim)        [n, n]
+/// weights[i]    = softmax(scores[i])                  each row sums to 1
+/// out_i         = sum_j weights[i][j] * v_j           [n, head_dim]
+/// ```
+///
+/// Step 2: when `causal` is true, token `i` may only look at tokens `j <= i`. Every
+/// `scores[i][j]` with `j > i` is replaced by `-inf` before the softmax.
+pub fn attend(q: &[f32], k: &[f32], v: &[f32], head_dim: usize, causal: bool) -> Vec<f32> {
+    todo!("step 1: scores, softmax, weighted sum of v. step 2: the causal mask")
+}
+
+// ---- Attention, step 4: RoPE ----
+
+/// Rotary position embedding: tells attention where each token is by rotating q and k.
+///
+/// A `head_dim` row is treated as `head_dim / 2` two-dimensional points. Llama pairs
+/// dimension `j` with dimension `j + head_dim / 2` (first half with second half, NOT
+/// neighbours `2j` and `2j + 1`). The pair `j` of the row at position `p` is rotated by
+/// the angle `p * freq_j`, with `freq_j = theta^(-2j / head_dim)`:
+///
+/// ```text
+/// out[j]              = x[j] * cos(angle) - x[j + head_dim/2] * sin(angle)
+/// out[j + head_dim/2] = x[j] * sin(angle) + x[j + head_dim/2] * cos(angle)
+/// ```
+///
+/// Pair 0 turns one radian per position; later pairs turn more and more slowly.
+pub struct Rope {
+    // TODO: whatever `forward` needs.
+}
+
+impl Rope {
+    /// `theta` is `rope_theta` from the config; `head_dim` is `hidden_size / num_attention_heads`.
+    pub fn new(head_dim: usize, theta: f64) -> Self {
+        todo!("step 4")
+    }
+
+    /// `x` is rows of `head_dim` for ONE head, flattened row-major; row `p` is the token
+    /// at position `p`. Same length as `x`.
+    pub fn forward(&self, x: &[f32]) -> Vec<f32> {
+        todo!("step 4: rotate each pair of each row by its position's angle")
+    }
+}
+
+// ---- Attention, step 3: all the heads ----
+
+/// The attention half of a decoder layer, with grouped-query heads:
+///
+/// ```text
+/// q = q_proj(x)    [n, num_heads    * head_dim]
+/// k = k_proj(x)    [n, num_kv_heads * head_dim]
+/// v = v_proj(x)    [n, num_kv_heads * head_dim]
+/// ```
+///
+/// Inside a row, the heads sit side by side: head `h` owns columns
+/// `h * head_dim .. (h + 1) * head_dim`.
+///
+/// There are fewer k/v heads than q heads (3 vs 9 in SmolLM2-135M), so each k/v head is
+/// shared by `num_heads / num_kv_heads` CONSECUTIVE q heads: q heads 0, 1, 2 use k/v
+/// head 0, q heads 3, 4, 5 use k/v head 1, and so on.
+///
+/// Each q head runs a causal [`attend`] against its k/v head. The per-head results are
+/// put back side by side into rows of `hidden_size`, in q head order, and go through
+/// `o_proj`.
+pub struct Attention {
+    // TODO: the four projections, and what you need to split rows into heads.
+}
+
+impl Attention {
+    /// Loads `{prefix}.q_proj.weight`, `k_proj`, `v_proj` and `o_proj`,
+    /// e.g. `prefix = "model.layers.0.self_attn"`. Head counts come from `config`.
+    pub fn from_safetensors(tensors: &SafeTensors, prefix: &str, config: &Config) -> Result<Self> {
+        todo!("step 3")
+    }
+
+    /// `x` is rows of `hidden_size`, flattened row-major. Same length as `x`.
+    ///
+    /// Step 4: when `rope` is given, every head of q and of k is rotated with it after
+    /// the projections and before attending. v is never rotated. Passing `None` skips
+    /// that, which is what lets step 3 be checked on its own.
+    pub fn forward(&self, x: &[f32], rope: Option<&Rope>) -> Vec<f32> {
+        todo!("step 3: project, split into heads, attend per head, concat, o_proj")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -895,5 +1010,444 @@ mod tests {
         let mlp = Mlp::from_safetensors(&tensors, &prefix).unwrap();
         let x = wavy_input(3, config.hidden_size);
         assert_close(&mlp.forward(&x), &reference_mlp(&dir, &prefix, &x), 1e-3);
+    }
+
+    // ---- Attention, step 1: softmax and one unmasked head ----
+
+    use std::f32::consts::LN_2;
+
+    #[test]
+    fn softmax_of_equal_scores_is_uniform() {
+        assert_close(&softmax(&[3.0; 4], 4), &[0.25; 4], 1e-6);
+    }
+
+    /// e^0 = 1 and e^ln2 = 2, so the weights are 1/3 and 2/3.
+    #[test]
+    fn softmax_matches_hand_computed_values() {
+        assert_close(&softmax(&[0.0, LN_2], 2), &[1.0 / 3.0, 2.0 / 3.0], 1e-6);
+    }
+
+    /// Normalizing over the whole slice instead gives 0.2, 0.2, 0.2, 0.4.
+    #[test]
+    fn softmax_normalizes_each_row_independently() {
+        assert_close(
+            &softmax(&[0.0, 0.0, 0.0, LN_2], 2),
+            &[0.5, 0.5, 1.0 / 3.0, 2.0 / 3.0],
+            1e-6,
+        );
+    }
+
+    /// e^1000 overflows f32 to inf, and inf / inf is NaN.
+    #[test]
+    fn softmax_of_large_scores_is_not_nan() {
+        assert_close(&softmax(&[1000.0, 1000.0], 2), &[0.5, 0.5], 1e-6);
+    }
+
+    #[test]
+    fn softmax_gives_zero_weight_to_negative_infinity() {
+        assert_eq!(softmax(&[0.0, f32::NEG_INFINITY], 2), [1.0, 0.0]);
+    }
+
+    #[test]
+    fn softmax_of_nothing_is_empty() {
+        assert!(softmax(&[], 4).is_empty());
+    }
+
+    /// One token can only look at itself, with weight 1, whatever q and k are.
+    #[test]
+    fn attend_single_token_returns_its_value() {
+        let out = attend(&[0.3, -2.0], &[5.0, 1.0], &[7.0, 9.0], 2, false);
+        assert_close(&out, &[7.0, 9.0], 1e-6);
+    }
+
+    /// q = 0 makes every score 0, so each token gets the plain average of the v rows.
+    #[test]
+    fn attend_with_zero_query_averages_values() {
+        let out = attend(&[0.0; 4], &[1.0, 2.0, 3.0, 4.0], &[1.0, 10.0, 3.0, 20.0], 2, false);
+        assert_close(&out, &[2.0, 15.0, 2.0, 15.0], 1e-6);
+    }
+
+    /// head_dim = 4, so the scale is 1/2: q · k1 = 2 ln2 becomes ln2 and the weights are
+    /// 1/3, 2/3. Without the scale they are 1/5, 4/5 and the output starts with 2.4.
+    #[test]
+    fn attend_divides_scores_by_sqrt_head_dim() {
+        let q = [2.0, 0.0, 0.0, 0.0];
+        let k = [0.0, 0.0, 0.0, 0.0, LN_2, 0.0, 0.0, 0.0];
+        let v = [0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0];
+        let out = attend(&[q, q].concat(), &k, &v, 4, false);
+        assert_close(&out, &[2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0], 1e-6);
+    }
+
+    /// Token 0 asks loudly (q = 1) and finds token 1 (k = 20); token 1 asks nothing
+    /// (q = 0) and averages. Scoring k_i against q_j instead swaps the two rows.
+    #[test]
+    fn attend_scores_each_query_against_every_key() {
+        let out = attend(&[1.0, 0.0], &[0.0, 20.0], &[1.0, 5.0], 1, false);
+        assert_close(&out, &[5.0, 3.0], 1e-6);
+    }
+
+    #[test]
+    fn attend_of_no_tokens_is_empty() {
+        assert!(attend(&[], &[], &[], 4, false).is_empty());
+    }
+
+    // ---- Attention, step 2: causal mask ----
+
+    /// Token 0 would love to look at token 1 (score 20) but is not allowed to.
+    #[test]
+    fn attend_causal_first_token_sees_only_itself() {
+        let out = attend(&[1.0, 1.0], &[0.0, 20.0], &[1.0, 5.0], 1, true);
+        assert_close(&out, &[1.0, 5.0], 1e-6);
+    }
+
+    /// The last token is allowed to see everything, so the mask changes nothing for it.
+    #[test]
+    fn attend_causal_last_token_matches_unmasked() {
+        let (q, k, v) = (wavy_input(3, 2), wavy_input(3, 2), wavy_input(3, 2));
+        let masked = attend(&q, &k, &v, 2, true);
+        let unmasked = attend(&q, &k, &v, 2, false);
+        assert_close(&masked[4..], &unmasked[4..], 1e-6);
+    }
+
+    /// Replacing the last token must leave the rows of the earlier tokens untouched.
+    #[test]
+    fn attend_causal_ignores_later_tokens() {
+        let (q, k, v) = (wavy_input(3, 2), wavy_input(3, 2), wavy_input(3, 2));
+        let before = attend(&q, &k, &v, 2, true);
+        let replace_last = |x: &[f32]| [&x[..4], &[9.0, -9.0]].concat();
+        let after = attend(&replace_last(&q), &replace_last(&k), &replace_last(&v), 2, true);
+        assert_eq!(before[..4], after[..4]);
+        assert_ne!(before[4..], after[4..]);
+    }
+
+    // ---- Attention, step 3: all the heads ----
+
+    /// An Attention built from an in-memory safetensors file with prefix `attn`. Each weight
+    /// is given as `[out_features, in_features]` rows; `hidden_size` is the width of `q`.
+    /// Weights used here are exact in bf16.
+    fn tiny_attention(
+        [q, k, v, o]: [&[&[f32]]; 4],
+        num_heads: usize,
+        num_kv_heads: usize,
+    ) -> Attention {
+        fn bytes(rows: &[&[f32]]) -> Vec<u8> {
+            rows.iter()
+                .flat_map(|row| row.iter())
+                .flat_map(|w| bf16::from_f32(*w).to_le_bytes())
+                .collect()
+        }
+        let all_bytes = [bytes(q), bytes(k), bytes(v), bytes(o)];
+        let view = |rows: &[&[f32]], bytes| {
+            let shape = vec![rows.len(), rows[0].len()];
+            safetensors::tensor::TensorView::new(Dtype::BF16, shape, bytes).unwrap()
+        };
+        let file = safetensors::serialize(
+            [
+                ("attn.q_proj.weight", view(q, &all_bytes[0])),
+                ("attn.k_proj.weight", view(k, &all_bytes[1])),
+                ("attn.v_proj.weight", view(v, &all_bytes[2])),
+                ("attn.o_proj.weight", view(o, &all_bytes[3])),
+            ],
+            None,
+        )
+        .unwrap();
+        let tensors = SafeTensors::deserialize(&file).unwrap();
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "hidden_size": q[0].len(), "vocab_size": 1, "num_hidden_layers": 1,
+            "num_attention_heads": num_heads, "num_key_value_heads": num_kv_heads,
+            "intermediate_size": 1, "rms_norm_eps": 1e-5, "rope_theta": 10000.0,
+            "tie_word_embeddings": true,
+        }))
+        .unwrap();
+        Attention::from_safetensors(&tensors, "attn", &config).unwrap()
+    }
+
+    /// cos and sin of `position * freq_j`, each `[n, head_dim / 2]`, as candle's `rope` wants.
+    fn rope_tables(n: usize, head_dim: usize, theta: f64) -> (Tensor, Tensor) {
+        let half = head_dim / 2;
+        let angles: Vec<f32> = (0..n)
+            .flat_map(|p| {
+                (0..half).map(move |j| {
+                    p as f32 * (theta as f32).powf(-2.0 * j as f32 / head_dim as f32)
+                })
+            })
+            .collect();
+        let angles = Tensor::from_vec(angles, (n, half), &Device::Cpu).unwrap();
+        (angles.cos().unwrap(), angles.sin().unwrap())
+    }
+
+    /// Grouped-query causal attention written with candle tensor ops, weights upcast to
+    /// f32, run on our f32 input. `rope` switches the rotation of q and k on or off.
+    fn reference_attention(
+        dir: &PathBuf,
+        prefix: &str,
+        x: &[f32],
+        config: &Config,
+        rope: bool,
+    ) -> Vec<f32> {
+        let device = Device::Cpu;
+        let tensors = unsafe {
+            candle_core::safetensors::MmapedSafetensors::new(dir.join("model.safetensors"))
+        }
+        .unwrap();
+        let linear = |proj: &str| {
+            let weight = tensors
+                .load(&format!("{prefix}.{proj}.weight"), &device)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap();
+            candle_nn::Linear::new(weight, None)
+        };
+        let (hidden, heads, kv_heads) = (
+            config.hidden_size,
+            config.num_attention_heads,
+            config.num_key_value_heads,
+        );
+        let (n, head_dim) = (x.len() / hidden, hidden / heads);
+        let x = Tensor::from_slice(x, (n, hidden), &device).unwrap();
+
+        // [n, heads * head_dim] -> [1, heads, n, head_dim]
+        let split = |t: Tensor, heads: usize| {
+            t.reshape((n, heads, head_dim))
+                .unwrap()
+                .transpose(0, 1)
+                .unwrap()
+                .contiguous()
+                .unwrap()
+                .unsqueeze(0)
+                .unwrap()
+        };
+        let mut q = split(linear("q_proj").forward(&x).unwrap(), heads);
+        let mut k = split(linear("k_proj").forward(&x).unwrap(), kv_heads);
+        let v = split(linear("v_proj").forward(&x).unwrap(), kv_heads);
+        if rope {
+            let (cos, sin) = rope_tables(n, head_dim, config.rope_theta);
+            q = candle_nn::rotary_emb::rope(&q, &cos, &sin).unwrap();
+            k = candle_nn::rotary_emb::rope(&k, &cos, &sin).unwrap();
+        }
+
+        // k/v head for each q head: 0, 0, 0, 1, 1, 1, ...
+        let kv_of: Vec<u32> = (0..heads).map(|h| (h / (heads / kv_heads)) as u32).collect();
+        let kv_of = Tensor::new(kv_of.as_slice(), &device).unwrap();
+        let k = k.index_select(&kv_of, 1).unwrap();
+        let v = v.index_select(&kv_of, 1).unwrap();
+
+        let mask: Vec<f32> = (0..n * n)
+            .map(|i| if i % n > i / n { f32::NEG_INFINITY } else { 0.0 })
+            .collect();
+        let mask = Tensor::from_vec(mask, (n, n), &device).unwrap();
+        let scores = (q.matmul(&k.transpose(2, 3).unwrap()).unwrap() / (head_dim as f64).sqrt())
+            .unwrap()
+            .broadcast_add(&mask)
+            .unwrap();
+        let weights = candle_nn::ops::softmax(&scores, 3).unwrap();
+        let out = weights
+            .matmul(&v)
+            .unwrap()
+            .squeeze(0)
+            .unwrap()
+            .transpose(0, 1)
+            .unwrap()
+            .reshape((n, hidden))
+            .unwrap();
+        linear("o_proj")
+            .forward(&out)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1()
+            .unwrap()
+    }
+
+    const IDENTITY_2: &[&[f32]] = &[&[1.0, 0.0], &[0.0, 1.0]];
+    const IDENTITY_4: &[&[f32]] = &[
+        &[1.0, 0.0, 0.0, 0.0],
+        &[0.0, 1.0, 0.0, 0.0],
+        &[0.0, 0.0, 1.0, 0.0],
+        &[0.0, 0.0, 0.0, 1.0],
+    ];
+
+    /// A single token attends to itself with weight 1, so q and k drop out:
+    /// v = v_proj([1, 1]) = [3, 7], and o_proj swaps the two.
+    #[test]
+    fn attention_of_single_token_is_o_proj_of_v_proj() {
+        let v: &[&[f32]] = &[&[1.0, 2.0], &[3.0, 4.0]];
+        let o: &[&[f32]] = &[&[0.0, 1.0], &[1.0, 0.0]];
+        let attention = tiny_attention([IDENTITY_2, IDENTITY_2, v, o], 1, 1);
+        assert_close(&attention.forward(&[1.0, 1.0], None), &[7.0, 3.0], 1e-6);
+    }
+
+    /// 4 q heads over 2 k/v heads, head_dim = 1. v = [5, 7], and each v head serves two
+    /// neighbouring q heads: [5, 5, 7, 7]. Cycling through the k/v heads gives [5, 7, 5, 7].
+    #[test]
+    fn attention_shares_each_kv_head_across_consecutive_q_heads() {
+        let kv: &[&[f32]] = &[&[1.0, 0.0, 0.0, 0.0], &[0.0, 1.0, 0.0, 0.0]];
+        let attention = tiny_attention([IDENTITY_4, kv, kv, IDENTITY_4], 4, 2);
+        let out = attention.forward(&[5.0, 7.0, 0.0, 0.0], None);
+        assert_close(&out, &[5.0, 5.0, 7.0, 7.0], 1e-6);
+    }
+
+    /// 2 heads of head_dim 1 that behave differently on the second token:
+    /// head 0 has q = k = x[0], so it scores [0, 400] and copies its own value, 20;
+    /// head 1 has q = 0, so it averages the values 2 and 4.
+    /// The first token only sees itself: [0, 2].
+    #[test]
+    fn attention_heads_attend_independently() {
+        let first_only: &[&[f32]] = &[&[1.0, 0.0], &[0.0, 0.0]];
+        let attention = tiny_attention([first_only, first_only, IDENTITY_2, IDENTITY_2], 2, 2);
+        let out = attention.forward(&[0.0, 2.0, 20.0, 4.0], None);
+        assert_close(&out, &[0.0, 2.0, 20.0, 3.0], 1e-6);
+    }
+
+    #[test]
+    fn attention_of_no_rows_is_empty() {
+        let attention = tiny_attention([IDENTITY_2; 4], 1, 1);
+        assert!(attention.forward(&[], None).is_empty());
+    }
+
+    /// The first layer's real attention input: embed -> input_layernorm on the prompt.
+    async fn normed_prompt(dir: &PathBuf) -> (Vec<f32>, Config) {
+        let (embedding, config) = ours(dir);
+        let ids = Tokenizer::from_dir(dir)
+            .unwrap()
+            .encode("The capital of France is");
+        let mmap = mmap_model(dir).unwrap();
+        let tensors = SafeTensors::deserialize(&mmap).unwrap();
+        let name = "model.layers.0.input_layernorm.weight";
+        let norm = RmsNorm::from_safetensors(&tensors, name, &config).unwrap();
+        (norm.forward(&embedding.forward(&ids)), config)
+    }
+
+    /// Steps 1 to 3 together on real weights, before RoPE exists.
+    #[tokio::test]
+    async fn attention_matches_reference_without_rope() {
+        let dir = model_dir().await;
+        let (x, config) = normed_prompt(&dir).await;
+        let mmap = mmap_model(&dir).unwrap();
+        let tensors = SafeTensors::deserialize(&mmap).unwrap();
+
+        let prefix = "model.layers.0.self_attn";
+        let attention = Attention::from_safetensors(&tensors, prefix, &config).unwrap();
+        let out = attention.forward(&x, None);
+        assert_eq!(out.len(), x.len());
+        let expected = reference_attention(&dir, prefix, &x, &config, false);
+        assert_close(&out, &expected, 1e-3);
+    }
+
+    // ---- Attention, step 4: RoPE ----
+
+    #[test]
+    fn rope_leaves_position_zero_unchanged() {
+        let rope = Rope::new(4, 10000.0);
+        assert_close(&rope.forward(&[1.0, 2.0, 3.0, 4.0]), &[1.0, 2.0, 3.0, 4.0], 1e-6);
+    }
+
+    /// head_dim = 2 is a single pair with freq 1: position p turns (1, 0) by p radians.
+    #[test]
+    fn rope_turns_first_pair_one_radian_per_position() {
+        let rope = Rope::new(2, 10000.0);
+        let out = rope.forward(&[1.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
+        let expected = [1.0, 0.0, 1f32.cos(), 1f32.sin(), 2f32.cos(), 2f32.sin()];
+        assert_close(&out, &expected, 1e-6);
+    }
+
+    /// Dimension 0 is paired with dimension 2. Pairing neighbours gives [cos 1, sin 1, 0, 0].
+    #[test]
+    fn rope_pairs_dimension_j_with_j_plus_half() {
+        let rope = Rope::new(4, 10000.0);
+        let out = rope.forward(&[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        assert_close(&out[4..], &[1f32.cos(), 0.0, 1f32.sin(), 0.0], 1e-6);
+    }
+
+    /// head_dim = 4, theta = 100: pair 1 has freq 100^(-2/4) = 0.1.
+    #[test]
+    fn rope_turns_later_pairs_more_slowly() {
+        let rope = Rope::new(4, 100.0);
+        let out = rope.forward(&[0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_close(&out[4..], &[0.0, 0.1f32.cos(), 0.0, 0.1f32.sin()], 1e-6);
+    }
+
+    /// Rotations never change lengths.
+    #[test]
+    fn rope_preserves_the_norm_of_each_row() {
+        let x = wavy_input(5, 8);
+        let out = Rope::new(8, 10000.0).forward(&x);
+        let norm = |row: &[f32]| row.iter().map(|v| v * v).sum::<f32>().sqrt();
+        for (row, rotated) in x.chunks_exact(8).zip(out.chunks_exact(8)) {
+            assert!((norm(row) - norm(rotated)).abs() < 1e-5);
+        }
+    }
+
+    /// The point of RoPE: the same q and k vectors score the same whenever they are the
+    /// same distance apart (positions 1 and 0 here, then 3 and 2).
+    #[test]
+    fn rope_dot_product_depends_only_on_relative_position() {
+        let rope = Rope::new(4, 100.0);
+        let q = rope.forward(&[[0.5, -1.0, 2.0, 0.3]; 4].concat());
+        let k = rope.forward(&[[1.5, 0.7, -0.2, 1.0]; 4].concat());
+        let dot = |i: usize, j: usize| -> f32 {
+            (0..4).map(|d| q[i * 4 + d] * k[j * 4 + d]).sum()
+        };
+        assert!((dot(1, 0) - dot(3, 2)).abs() < 1e-5);
+        assert!((dot(1, 0) - dot(3, 0)).abs() > 1e-2);
+    }
+
+    #[test]
+    fn rope_of_no_rows_is_empty() {
+        assert!(Rope::new(4, 10000.0).forward(&[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn rope_matches_reference() {
+        let config = Config::from_dir(&model_dir().await).unwrap();
+        let head_dim = config.hidden_size / config.num_attention_heads;
+        let (n, x) = (7, wavy_input(7, head_dim));
+
+        let (cos, sin) = rope_tables(n, head_dim, config.rope_theta);
+        let x_ref = Tensor::from_slice(&x, (1, 1, n, head_dim), &Device::Cpu).unwrap();
+        let expected: Vec<f32> = candle_nn::rotary_emb::rope(&x_ref, &cos, &sin)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1()
+            .unwrap();
+        let out = Rope::new(head_dim, config.rope_theta).forward(&x);
+        assert_close(&out, &expected, 1e-5);
+    }
+
+    /// The whole attention block as the model runs it.
+    #[tokio::test]
+    async fn attention_matches_reference_with_rope() {
+        let dir = model_dir().await;
+        let (x, config) = normed_prompt(&dir).await;
+        let mmap = mmap_model(&dir).unwrap();
+        let tensors = SafeTensors::deserialize(&mmap).unwrap();
+        let rope = Rope::new(config.hidden_size / config.num_attention_heads, config.rope_theta);
+
+        let prefix = "model.layers.0.self_attn";
+        let attention = Attention::from_safetensors(&tensors, prefix, &config).unwrap();
+        let out = attention.forward(&x, Some(&rope));
+        let expected = reference_attention(&dir, prefix, &x, &config, true);
+        assert_close(&out, &expected, 1e-3);
+
+        // RoPE has to matter, or this test is no better than the one without it.
+        let without = reference_attention(&dir, prefix, &x, &config, false);
+        assert!(out.iter().zip(&without).any(|(a, b)| (a - b).abs() > 1e-2));
+    }
+
+    /// The last layer on a synthetic input: checks the prefix selects that layer's weights.
+    #[tokio::test]
+    async fn attention_loads_last_layer_by_prefix() {
+        let dir = model_dir().await;
+        let config = Config::from_dir(&dir).unwrap();
+        let mmap = mmap_model(&dir).unwrap();
+        let tensors = SafeTensors::deserialize(&mmap).unwrap();
+        let rope = Rope::new(config.hidden_size / config.num_attention_heads, config.rope_theta);
+
+        let prefix = format!("model.layers.{}.self_attn", config.num_hidden_layers - 1);
+        let attention = Attention::from_safetensors(&tensors, &prefix, &config).unwrap();
+        let x = wavy_input(3, config.hidden_size);
+        let expected = reference_attention(&dir, &prefix, &x, &config, true);
+        assert_close(&attention.forward(&x, Some(&rope)), &expected, 1e-3);
     }
 }
