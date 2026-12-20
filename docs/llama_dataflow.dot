@@ -1,0 +1,111 @@
+// SmolLM2-135M (Llama architecture) forward pass. n = number of tokens.
+// Render: dot -Tpng -Gdpi=150 docs/llama_dataflow.dot -o docs/llama_dataflow.png
+digraph llama {
+  graph [rankdir=TB, fontname="Menlo", fontsize=12, nodesep=0.35, ranksep=0.32, bgcolor="white", pad=0.3,
+         label="SmolLM2-135M forward pass   (n = number of tokens)", labelloc=t, fontsize=16];
+  node  [fontname="Menlo", fontsize=11, style="filled", penwidth=1.2];
+  edge  [fontname="Menlo", fontsize=10, color="#555555", arrowsize=0.7];
+
+  // Legend
+  subgraph cluster_legend {
+    label="legend"; fontsize=11; style="rounded,dashed"; color="#999999";
+    lw [label="weight (from file)\nname [shape]", shape=box, fillcolor="#fde7b0", color="#c99a2e"];
+    la [label="activation (computed)\n[shape]", shape=box, style="rounded,filled", fillcolor="#dbeafe", color="#3b6fb6"];
+    lo [label="operation", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+    lr [label="+  residual add", shape=box, style="rounded,filled", fillcolor="#d9f2dc", color="#3c8d48"];
+    lw -> la -> lo -> lr [style=invis];
+  }
+
+  // Styles
+  node [shape=box, style="rounded,filled", fillcolor="#dbeafe", color="#3b6fb6"];   // activations by default
+
+  ids    [label="token ids\n[n]"];
+  W_emb  [label="embed_tokens\n[49152, 576]", shape=box, style=filled, fillcolor="#fde7b0", color="#c99a2e"];
+  lookup [label="row lookup", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+  x      [label="x  (residual stream)\n[n, 576]", penwidth=2];
+
+  ids -> lookup; W_emb -> lookup; lookup -> x;
+
+  subgraph cluster_layer {
+    label="decoder layer   × 30   (layers.0 … layers.29)";
+    fontsize=13; style="rounded"; color="#3b6fb6"; penwidth=1.5;
+
+    // --- attention block ---
+    W_ln1  [label="input_layernorm\n[576]", shape=box, style=filled, fillcolor="#fde7b0", color="#c99a2e"];
+    norm1  [label="RMSNorm", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+    xn     [label="xn\n[n, 576]"];
+
+    W_q [label="q_proj\n[576, 576]", shape=box, style=filled, fillcolor="#fde7b0", color="#c99a2e"];
+    W_k [label="k_proj\n[192, 576]", shape=box, style=filled, fillcolor="#fde7b0", color="#c99a2e"];
+    W_v [label="v_proj\n[192, 576]", shape=box, style=filled, fillcolor="#fde7b0", color="#c99a2e"];
+    mq  [label="matmul", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+    mk  [label="matmul", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+    mv  [label="matmul", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+    q   [label="q\n[n, 9 heads, 64]"];
+    k   [label="k\n[n, 3 heads, 64]"];
+    v   [label="v\n[n, 3 heads, 64]"];
+    rope [label="RoPE\n(rotate by position)", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+
+    scores_op [label="softmax(q·kᵀ / 8 + causal mask)\neach k head shared by 3 q heads", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+    scores    [label="scores\n[9, n, n]"];
+    wsum      [label="× v, concat heads", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+    heads     [label="[n, 576]"];
+    W_o  [label="o_proj\n[576, 576]", shape=box, style=filled, fillcolor="#fde7b0", color="#c99a2e"];
+    mo   [label="matmul", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+    attn [label="attention out\n[n, 576]"];
+    add1 [label="+", shape=circle, fillcolor="#d9f2dc", color="#3c8d48", width=0.45, fixedsize=true, fontsize=16];
+    h    [label="h\n[n, 576]", penwidth=2];
+
+    W_ln1 -> norm1; norm1 -> xn;
+    xn -> mq; W_q -> mq; mq -> q;
+    xn -> mk; W_k -> mk; mk -> k;
+    xn -> mv; W_v -> mv; mv -> v;
+    q -> rope; k -> rope;
+    rope -> scores_op [label=" q, k"];
+    scores_op -> scores -> wsum;
+    v -> wsum;
+    wsum -> heads -> mo; W_o -> mo; mo -> attn -> add1 -> h;
+
+    // --- MLP block ---
+    W_ln2 [label="post_attention_layernorm\n[576]", shape=box, style=filled, fillcolor="#fde7b0", color="#c99a2e"];
+    norm2 [label="RMSNorm", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+    hn    [label="hn\n[n, 576]"];
+    W_g [label="gate_proj\n[1536, 576]", shape=box, style=filled, fillcolor="#fde7b0", color="#c99a2e"];
+    W_u [label="up_proj\n[1536, 576]", shape=box, style=filled, fillcolor="#fde7b0", color="#c99a2e"];
+    mg  [label="matmul", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+    mu  [label="matmul", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+    g   [label="gate\n[n, 1536]"];
+    u   [label="up\n[n, 1536]"];
+    swiglu [label="silu(gate) × up", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+    act  [label="[n, 1536]"];
+    W_d  [label="down_proj\n[576, 1536]", shape=box, style=filled, fillcolor="#fde7b0", color="#c99a2e"];
+    md   [label="matmul", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+    mlp  [label="MLP out\n[n, 576]"];
+    add2 [label="+", shape=circle, fillcolor="#d9f2dc", color="#3c8d48", width=0.45, fixedsize=true, fontsize=16];
+    xo   [label="x'  (next layer's x)\n[n, 576]", penwidth=2];
+
+    h -> norm2; W_ln2 -> norm2; norm2 -> hn;
+    hn -> mg; W_g -> mg; mg -> g;
+    hn -> mu; W_u -> mu; mu -> u;
+    g -> swiglu; u -> swiglu; swiglu -> act -> md; W_d -> md; md -> mlp -> add2 -> xo;
+
+    // residual skips
+    h -> add2 [color="#3c8d48", penwidth=2, style=dashed, label=" residual", fontcolor="#3c8d48"];
+  }
+
+  x -> norm1;
+  x -> add1 [color="#3c8d48", penwidth=2, style=dashed, label=" residual", fontcolor="#3c8d48"];
+  xo -> x [color="#3b6fb6", style=dotted, constraint=false, label="  next layer", fontcolor="#3b6fb6"];
+
+  // --- output head ---
+  W_norm [label="model.norm\n[576]", shape=box, style=filled, fillcolor="#fde7b0", color="#c99a2e"];
+  normf  [label="RMSNorm", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+  xf     [label="[n, 576]"];
+  W_head [label="embed_tokensᵀ  (tied, reused)\n[576, 49152]", shape=box, style=filled, fillcolor="#fde7b0", color="#c99a2e"];
+  mh     [label="matmul", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+  logits [label="logits\n[n, 49152]", penwidth=2];
+  argmax [label="argmax of last row", shape=ellipse, fillcolor="#eeeeee", color="#888888"];
+  next   [label="next token id"];
+
+  xo -> normf [label=" after layer 29"]; W_norm -> normf; normf -> xf -> mh; W_head -> mh; mh -> logits -> argmax -> next;
+}

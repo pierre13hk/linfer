@@ -219,7 +219,7 @@ pub fn softmax(x: &[f32], width: usize) -> Vec<f32> {
             sum = sum + (x[j] - max).exp();
         }
         for j in start..end {
-            res.push(x[j].exp() / sum);
+            res.push((x[j] - max).exp() / sum);
         } 
     }
     res
