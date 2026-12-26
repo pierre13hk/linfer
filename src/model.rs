@@ -288,19 +288,42 @@ pub fn attend(q: &[f32], k: &[f32], v: &[f32], head_dim: usize, causal: bool) ->
 ///
 /// Pair 0 turns one radian per position; later pairs turn more and more slowly.
 pub struct Rope {
-    // TODO: whatever `forward` needs.
+    head_dim: usize,
+    theta: f64,
 }
 
 impl Rope {
     /// `theta` is `rope_theta` from the config; `head_dim` is `hidden_size / num_attention_heads`.
-    pub fn new(_head_dim: usize, _theta: f64) -> Self {
-        todo!("step 4")
+    pub fn new(head_dim: usize, theta: f64) -> Self {
+        Self { head_dim, theta }
     }
 
     /// `x` is rows of `head_dim` for ONE head, flattened row-major; row `p` is the token
     /// at position `p`. Same length as `x`.
-    pub fn forward(&self, _x: &[f32]) -> Vec<f32> {
-        todo!("step 4: rotate each pair of each row by its position's angle")
+    pub fn forward(&self, x: &[f32]) -> Vec<f32> {
+        let half_head_dim = self.head_dim / 2;
+        let mut out = Vec::<f32>::new();
+        let row_count = x.len() / self.head_dim;
+        for i in 0..row_count {
+            let mut row = x[i * self.head_dim..i * self.head_dim + self.head_dim].to_vec();
+            for j in 0..half_head_dim {
+                let x_coord = row[j];
+                let y_coord = row[j + half_head_dim];
+                let freq_j = self.theta.powf(-2.0 * (j as f64) / self.head_dim as f64);
+                let angle = i as f64 * freq_j;
+                // The angle is computed in f64 for precision; the rotation is done in f32.
+                let cos = angle.cos() as f32;
+                let sin = angle.sin() as f32;
+                let rot_x_coord = x_coord * cos - y_coord * sin;
+                let rot_y_coord = x_coord * sin + y_coord * cos;
+                row[j] = rot_x_coord;
+                row[j + half_head_dim] = rot_y_coord;
+            }
+            out.extend_from_slice(&row);
+
+
+        }
+        out
     }
 }
 
@@ -416,6 +439,8 @@ mod tests {
     use crate::tokenizer::Tokenizer;
     use crate::{MODEL, download_model, mmap_model};
     use candle_core::{DType, Device, Module, Tensor};
+    use half::bf16;
+    use safetensors::Dtype;
     use std::path::PathBuf;
 
     const EMBED_TOKENS: &str = "model.embed_tokens.weight";
