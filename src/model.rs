@@ -1,4 +1,5 @@
 use anyhow::Ok;
+use candle_nn::embedding;
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 use std::{fs::File, path::Path};
@@ -484,6 +485,40 @@ impl Decoder {
         let h: Vec<f32> = attention.iter().zip(x).map(|(a, b)| a + b).collect();
         let mlp = self.mlp.forward(&self.norm2.forward(&h));
         h.iter().zip(mlp).map(|(a, b)| a + b).collect()
+    }
+}
+
+pub struct Model {
+    embedding: Embedding,
+    decoders: Vec<Decoder>,
+    rms: RmsNorm,
+    rope: Rope,
+}
+
+impl Model {
+    /// Loads the embedding, every decoder layer (`model.layers.0`, `model.layers.1`, ...),
+    /// and the final norm `model.norm.weight`. Builds the one `Rope` all layers share.
+    pub fn from_safetensors(tensors: &SafeTensors, config: &Config) -> Result<Self> {
+        let mut decoders = Vec::<Decoder>::new();
+        for i in 0..config.num_hidden_layers {
+            let prefix = format!("model.layers.{i}");
+            decoders.push(Decoder::from_safetensors(tensors, &prefix, config)?);
+        }
+        let head_dim = config.hidden_size / config.num_attention_heads;
+        Ok(Self {
+            embedding: Embedding::from_safetensors(tensors, config)?,
+            decoders,
+            rms: RmsNorm::from_safetensors(tensors, "model.norm.weight", config)?,
+            rope: Rope::new(head_dim, config.rope_theta),
+        })
+    }
+
+    pub fn forward(&self, ids: &[u32]) -> Vec<f32> {
+        let mut x = self.embedding.forward(ids);
+        for layer in &self.decoders {
+            x = layer.forward(&x, Some(&self.rope));
+        }
+        self.rms.forward(&x)
     }
 }
 
@@ -1810,5 +1845,139 @@ mod tests {
         let x = wavy_input(3, config.hidden_size);
         let expected = reference_decoder(&dir, &prefix, &x, &config);
         assert_close(&decoder.forward(&x, Some(&rope)), &expected, 1e-3);
+    }
+
+    // ---- Model ----
+
+    /// The weights of one tiny layer: norm1, norm2, attention (q, k, v, o), mlp (gate, up, down).
+    type TinyLayer = (&'static [f32], &'static [f32], [&'static [&'static [f32]]; 4], [&'static [&'static [f32]]; 3]);
+
+    const LAYER_A: TinyLayer = (&[1.0, 1.0], &[2.0, 0.5], IDENTITY_ATTENTION, SQUARING_MLP);
+    const LAYER_B: TinyLayer = (&[0.5, 2.0], &[1.0, 1.0], IDENTITY_ATTENTION, SILENT_MLP);
+
+    /// Three tokens of hidden_size 2. Values are exact in bf16.
+    const TINY_EMBEDDINGS: &[&[f32]] = &[&[3.0, 4.0], &[1.0, -2.0], &[2.0, 2.0]];
+
+    /// A one-head Model built from an in-memory safetensors file, with the real tensor
+    /// names. `vocab_size` is `embeddings.len()` and `hidden_size` is `norm.len()`.
+    fn tiny_model(embeddings: &[&[f32]], layers: &[TinyLayer], norm: &[f32]) -> Model {
+        fn bf16_bytes<'a>(values: impl Iterator<Item = &'a f32>) -> Vec<u8> {
+            values
+                .flat_map(|w| bf16::from_f32(*w).to_le_bytes())
+                .collect()
+        }
+        let mut named: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut vector = |name: String, weight: &[f32]| {
+            named.push((name, vec![weight.len()], bf16_bytes(weight.iter())));
+        };
+        vector("model.norm.weight".to_string(), norm);
+        for (i, (norm1, norm2, _, _)) in layers.iter().enumerate() {
+            vector(format!("model.layers.{i}.input_layernorm.weight"), norm1);
+            vector(format!("model.layers.{i}.post_attention_layernorm.weight"), norm2);
+        }
+        let mut matrix = |name: String, rows: &[&[f32]]| {
+            let shape = vec![rows.len(), rows[0].len()];
+            named.push((name, shape, bf16_bytes(rows.iter().flat_map(|row| row.iter()))));
+        };
+        matrix("model.embed_tokens.weight".to_string(), embeddings);
+        for (i, (_, _, attn, mlp)) in layers.iter().enumerate() {
+            for (proj, rows) in ["q_proj", "k_proj", "v_proj", "o_proj"].iter().zip(attn) {
+                matrix(format!("model.layers.{i}.self_attn.{proj}.weight"), rows);
+            }
+            for (proj, rows) in ["gate_proj", "up_proj", "down_proj"].iter().zip(mlp) {
+                matrix(format!("model.layers.{i}.mlp.{proj}.weight"), rows);
+            }
+        }
+        let views = named.iter().map(|(name, shape, bytes)| {
+            let view = safetensors::tensor::TensorView::new(Dtype::BF16, shape.clone(), bytes);
+            (name.as_str(), view.unwrap())
+        });
+        let file = safetensors::serialize(views, None).unwrap();
+        let tensors = SafeTensors::deserialize(&file).unwrap();
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "hidden_size": norm.len(), "vocab_size": embeddings.len(),
+            "num_hidden_layers": layers.len(), "num_attention_heads": 1,
+            "num_key_value_heads": 1, "intermediate_size": 1, "rms_norm_eps": 1e-5,
+            "rope_theta": 10000.0, "tie_word_embeddings": true,
+        }))
+        .unwrap();
+        Model::from_safetensors(&tensors, &config).unwrap()
+    }
+
+    /// What one tiny layer must output, from the blocks that have their own tests.
+    fn tiny_layer_output(layer: TinyLayer, x: &[f32], rope: Option<&Rope>) -> Vec<f32> {
+        let (norm1, norm2, attn, mlp) = layer;
+        decoder_from_blocks(norm1, norm2, attn, mlp, x, rope)
+    }
+
+    /// No layers: all that is left is the lookup and the final norm.
+    /// norm([-3, -3]) = [-1, -1] and norm([2, 2]) = [1, 1], then times the weight [1, 2].
+    #[test]
+    fn model_with_no_layers_norms_the_embeddings() {
+        let model = tiny_model(&[&[2.0, 2.0], &[-3.0, -3.0]], &[], &[1.0, 2.0]);
+        assert_close(&model.forward(&[1, 0]), &[-1.0, -2.0, 1.0, 2.0], 1e-4);
+    }
+
+    /// Layer A reads the embeddings, layer B reads layer A's output, then the final norm.
+    /// Running B first, or giving both layers the embeddings, gives another result.
+    #[test]
+    fn model_feeds_each_layer_the_previous_layers_output() {
+        let model = tiny_model(TINY_EMBEDDINGS, &[LAYER_A, LAYER_B], &[1.0, 2.0]);
+        let rope = Rope::new(2, 10000.0);
+        let x: Vec<f32> = TINY_EMBEDDINGS.concat();
+        let stack = |first, second| {
+            let x = tiny_layer_output(first, &x, Some(&rope));
+            let x = tiny_layer_output(second, &x, Some(&rope));
+            tiny_norm(&[1.0, 2.0], 1e-5).forward(&x)
+        };
+        let expected = stack(LAYER_A, LAYER_B);
+        assert_close(&model.forward(&[0, 1, 2]), &expected, 1e-5);
+
+        let reversed = stack(LAYER_B, LAYER_A);
+        assert!(expected.iter().zip(&reversed).any(|(a, b)| (a - b).abs() > 1e-2));
+    }
+
+    /// The model rotates q and k with its own Rope; without it the result is different.
+    #[test]
+    fn model_applies_rope_in_its_layers() {
+        let model = tiny_model(TINY_EMBEDDINGS, &[LAYER_A], &[1.0, 1.0]);
+        let rope = Rope::new(2, 10000.0);
+        let x: Vec<f32> = TINY_EMBEDDINGS.concat();
+        let through = |rope| tiny_norm(&[1.0, 1.0], 1e-5).forward(&tiny_layer_output(LAYER_A, &x, rope));
+        let expected = through(Some(&rope));
+        assert_close(&model.forward(&[0, 1, 2]), &expected, 1e-5);
+        assert!(expected.iter().zip(&through(None)).any(|(a, b)| (a - b).abs() > 1e-3));
+    }
+
+    #[test]
+    fn model_of_no_ids_is_empty() {
+        let model = tiny_model(TINY_EMBEDDINGS, &[LAYER_A], &[1.0, 1.0]);
+        assert!(model.forward(&[]).is_empty());
+    }
+
+    /// The whole network: candle's embedding, every layer's reference in order, final norm.
+    fn reference_model(dir: &PathBuf, ids: &[u32], config: &Config) -> Vec<f32> {
+        let mut x = reference_forward(dir, ids);
+        for i in 0..config.num_hidden_layers {
+            x = reference_decoder(dir, &format!("model.layers.{i}"), &x, config);
+        }
+        reference_rms_norm(dir, "model.norm.weight", &x, config.rms_norm_eps)
+    }
+
+    /// The final hidden states of the prompt, through all the real layers.
+    #[tokio::test]
+    async fn model_matches_reference_on_prompt() {
+        let dir = model_dir().await;
+        let config = Config::from_dir(&dir).unwrap();
+        let ids = Tokenizer::from_dir(&dir)
+            .unwrap()
+            .encode("The capital of France is");
+        let mmap = mmap_model(&dir).unwrap();
+        let tensors = SafeTensors::deserialize(&mmap).unwrap();
+
+        let model = Model::from_safetensors(&tensors, &config).unwrap();
+        let out = model.forward(&ids);
+        assert_eq!(out.len(), ids.len() * config.hidden_size);
+        assert_close(&out, &reference_model(&dir, &ids, &config), 1e-3);
     }
 }
