@@ -96,6 +96,16 @@ impl RmsNorm {
     }
 }
 
+/// Dot product of two vectors of the same length.
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len(), "dot of vectors of different lengths");
+    let mut sum = 0.0;
+    for i in 0..a.len() {
+        sum += a[i] * b[i];
+    }
+    sum
+}
+
 /// Bias-free linear projection: `y = x · Wᵀ`, weight stored `[out_features, in_features]`.
 ///
 /// Every Llama projection is one of these: q/k/v/o in attention, gate/up/down in the MLP.
@@ -122,13 +132,6 @@ impl Linear {
         self.linear_weights.len()
     }
 
-    fn dot(&self, vec1: &Vec<f32>, vec2: &Vec<f32>) -> f32 {
-        let mut sum = 0.0;
-        for i in 0..self.in_features() {
-            sum += vec1[i] * vec2[i];
-        }
-        sum
-    }
     /// `x` is rows of `in_features`, flattened row-major. Returns rows of `out_features`.
     /// Panics if `x.len()` is not a multiple of `in_features`.
     pub fn forward(&self, x: &[f32]) -> Vec<f32> {
@@ -139,9 +142,9 @@ impl Linear {
             let rows = x.len() / in_features;
             let mut res = Vec::<f32>::new();
             for i in 0..rows {
-                let row = x[i * in_features..i * in_features + in_features].to_vec();
+                let row = &x[i * in_features..i * in_features + in_features];
                 for j in 0..self.out_features() {
-                    let val = self.dot(&row, &self.linear_weights[j]);
+                    let val = dot(row, &self.linear_weights[j]);
                     res.push(val);
                 }
             }
@@ -239,7 +242,37 @@ pub fn softmax(x: &[f32], width: usize) -> Vec<f32> {
 /// Step 2: when `causal` is true, token `i` may only look at tokens `j <= i`. Every
 /// `scores[i][j]` with `j > i` is replaced by `-inf` before the softmax.
 pub fn attend(q: &[f32], k: &[f32], v: &[f32], head_dim: usize, causal: bool) -> Vec<f32> {
-    todo!("step 1: scores, softmax, weighted sum of v. step 2: the causal mask")
+    let q = q.to_vec();
+    let k = k.to_vec();
+    let head_dim_sqrt = (head_dim as f32).sqrt();
+    let mut weights = Vec::<f32>::new();
+    let mut scores = Vec::<f32>::new();
+    let mut outs = Vec::<f32>::new();
+    let n = q.len() / head_dim;
+    for i in 0..n {
+        let mut row = Vec::<f32>::new();
+        for j in 0..n {
+            if causal && j > i {
+                row.push(f32::NEG_INFINITY);
+            } else {
+                let q_slice = &q[(i * head_dim)..(i * head_dim + head_dim)];
+                let k_slice = &k[(j * head_dim)..(j * head_dim + head_dim)];
+                let res = dot(q_slice, k_slice) / head_dim_sqrt;
+                row.push(res);
+            }
+        }
+        let weights_i = softmax(&row, n);
+        let mut out_i = vec![0.0; head_dim];
+        for j in 0..n {
+            let w = weights_i[j];
+            let v_j = &v[(j * head_dim)..(j * head_dim + head_dim)];
+            for d in 0..head_dim {
+                out_i[d] = out_i[d] + w * v_j[d];
+            }
+        }
+        outs.append(&mut out_i);
+    }
+    outs
 }
 
 // ---- Attention, step 4: RoPE ----
