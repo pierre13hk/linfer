@@ -122,16 +122,16 @@ impl Tokenizer {
         let mut curr = String::new();
         for c in text.chars() {
             if c.is_numeric() {
-                if curr.len() > 0 {
+                if !curr.is_empty() {
                     res.push(curr.clone());
                 }
                 res.push(c.to_string());
                 curr.clear();
                 continue;
             }
-            curr.push(c.clone());
+            curr.push(c);
         }
-        if curr.len() > 0 {
+        if !curr.is_empty() {
             res.push(curr.clone());
         }
 

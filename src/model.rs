@@ -1,10 +1,6 @@
 use anyhow::Ok;
-use candle_core::safetensors::load;
-use half::{bf16, vec};
-use safetensors::{Dtype, SafeTensors};
+use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
-use serde_json;
-use std::mem::size_of;
 use std::{fs::File, path::Path};
 
 use crate::error::Result;
@@ -39,9 +35,9 @@ pub struct Embedding {
 }
 
 impl Embedding {
-    pub fn from_safetensors(tensors: &SafeTensors, config: &Config) -> Result<Self> {
+    pub fn from_safetensors(tensors: &SafeTensors, _config: &Config) -> Result<Self> {
         let name = "model.embed_tokens.weight";
-        let weights = load_tensor(tensors, &name)?;
+        let weights = load_tensor(tensors, name)?;
         Ok(Embedding {
             lookup_table: weights,
         })
@@ -136,7 +132,7 @@ impl Linear {
     /// `x` is rows of `in_features`, flattened row-major. Returns rows of `out_features`.
     /// Panics if `x.len()` is not a multiple of `in_features`.
     pub fn forward(&self, x: &[f32]) -> Vec<f32> {
-        if x.len() % self.in_features() != 0 {
+        if !x.len().is_multiple_of(self.in_features()) {
             panic!("wrong x dimensions in linear.forward")
         } else {
             let in_features = self.in_features();
@@ -220,7 +216,7 @@ pub fn softmax(x: &[f32], width: usize) -> Vec<f32> {
         let max = x[start..end].iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let mut sum = 0.0;
         for j in start..end {
-            sum = sum + (x[j] - max).exp();
+            sum += (x[j] - max).exp();
         }
         for j in start..end {
             res.push((x[j] - max).exp() / sum);
@@ -246,8 +242,8 @@ pub fn attend(q: &[f32], k: &[f32], v: &[f32], head_dim: usize, causal: bool) ->
     let q = q.to_vec();
     let k = k.to_vec();
     let head_dim_sqrt = (head_dim as f32).sqrt();
-    let mut weights = Vec::<f32>::new();
-    let mut scores = Vec::<f32>::new();
+    let _weights = Vec::<f32>::new();
+    let _scores = Vec::<f32>::new();
     let mut outs = Vec::<f32>::new();
     let n = q.len() / head_dim;
     for i in 0..n {
@@ -268,7 +264,7 @@ pub fn attend(q: &[f32], k: &[f32], v: &[f32], head_dim: usize, causal: bool) ->
             let w = weights_i[j];
             let v_j = &v[(j * head_dim)..(j * head_dim + head_dim)];
             for d in 0..head_dim {
-                out_i[d] = out_i[d] + w * v_j[d];
+                out_i[d] += w * v_j[d];
             }
         }
         outs.append(&mut out_i);
@@ -297,13 +293,13 @@ pub struct Rope {
 
 impl Rope {
     /// `theta` is `rope_theta` from the config; `head_dim` is `hidden_size / num_attention_heads`.
-    pub fn new(head_dim: usize, theta: f64) -> Self {
+    pub fn new(_head_dim: usize, _theta: f64) -> Self {
         todo!("step 4")
     }
 
     /// `x` is rows of `head_dim` for ONE head, flattened row-major; row `p` is the token
     /// at position `p`. Same length as `x`.
-    pub fn forward(&self, x: &[f32]) -> Vec<f32> {
+    pub fn forward(&self, _x: &[f32]) -> Vec<f32> {
         todo!("step 4: rotate each pair of each row by its position's angle")
     }
 }
