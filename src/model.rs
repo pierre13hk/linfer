@@ -520,6 +520,65 @@ impl Model {
         }
         self.rms.forward(&x)
     }
+
+    /// Scores every token of the vocabulary as the continuation of one position.
+    ///
+    /// `hidden` is ONE row of `hidden_size`: a row of what [`Model::forward`] returns.
+    /// Returns `vocab_size` logits; a higher logit means a more likely next token.
+    ///
+    /// The embeddings are tied (`tie_word_embeddings`), so there is no separate output
+    /// weight: `logits[t] = hidden · embedding_row_t`.
+    pub fn logits(&self, hidden: &[f32]) -> Vec<f32> {
+        let mut dots = Vec::<f32>::new();
+        let mut max_index = -1;
+        for token_embedding in &self.embedding.lookup_table {
+            dots.push(dot(hidden, &token_embedding));
+        }
+        dots
+    }
+
+    /// The most likely token to follow `ids` (greedy decoding).
+    ///
+    /// Runs [`Model::forward`], takes the LAST row of the result (the position that
+    /// predicts what comes next), and returns the [`argmax`] of its [`Model::logits`].
+    /// Panics if `ids` is empty.
+    pub fn next_token(&self, ids: &[u32]) -> u32 {
+        let hidden = self.forward(ids);
+        // One row per id, so the row width is the total length over the number of ids.
+        let hidden_size = hidden.len() / ids.len();
+        let last_row = &hidden[hidden.len() - hidden_size..];
+        argmax(&self.logits(last_row))
+    }
+
+    /// Extends `ids` by `max_new_tokens` tokens, one [`Model::next_token`] at a time.
+    ///
+    /// Each new token is appended before predicting the following one. Returns the
+    /// prompt ids followed by the new ones: `ids.len() + max_new_tokens` ids.
+    pub fn generate(&self, ids: &[u32], max_new_tokens: usize) -> Vec<u32> {
+        let mut ids = ids.to_vec();
+        for i in 0..max_new_tokens {
+            let next = self.next_token(&ids);
+            ids.push(next);
+        }
+        ids
+    }
+}
+
+/// Index of the largest value of `x`, as a token id. The first one wins a tie.
+/// Panics if `x` is empty.
+pub fn argmax(x: &[f32]) -> u32 {
+    if x.len() == 0 {
+        panic!()
+    }
+    let mut max = x[0];
+    let mut max_index = 0;
+    for i in 1..x.len() {
+        if x[i] > max {
+            max = x[i];
+            max_index = i;
+        }
+    }
+    max_index as u32
 }
 
 #[cfg(test)]
@@ -1979,5 +2038,138 @@ mod tests {
         let out = model.forward(&ids);
         assert_eq!(out.len(), ids.len() * config.hidden_size);
         assert_close(&out, &reference_model(&dir, &ids, &config), 1e-3);
+    }
+
+    // ---- Logits and greedy generation ----
+
+    #[test]
+    fn argmax_returns_the_index_of_the_largest_value() {
+        assert_eq!(argmax(&[1.0, 5.0, 3.0]), 1);
+    }
+
+    /// Starting the search from 0.0 instead of from the first value gives 0 here.
+    #[test]
+    fn argmax_of_all_negative_values_is_the_least_negative() {
+        assert_eq!(argmax(&[-3.0, -2.0, -1.0]), 2);
+    }
+
+    #[test]
+    fn argmax_of_a_tie_is_the_first_index() {
+        assert_eq!(argmax(&[2.0, 7.0, 7.0]), 1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn argmax_of_nothing_panics() {
+        argmax(&[]);
+    }
+
+    /// One logit per vocabulary row: [2, 5] · [1, 0] = 2, · [0, 1] = 5, · [2, 3] = 19.
+    #[test]
+    fn logits_dot_the_hidden_row_with_every_embedding_row() {
+        let model = tiny_model(&[&[1.0, 0.0], &[0.0, 1.0], &[2.0, 3.0]], &[], &[1.0, 1.0]);
+        assert_close(&model.logits(&[2.0, 5.0]), &[2.0, 5.0, 19.0], 1e-6);
+    }
+
+    /// A model with no layers, where each token points at the next one:
+    /// after token 0 the logits are largest for token 1, after token 1 for token 2,
+    /// and token 2 predicts itself.
+    ///
+    /// ```text
+    /// last token   hidden ∝    logits for tokens 0, 1, 2 ∝
+    /// 0            [1, 0]      1,  2,  1     -> 1
+    /// 1            [2, 1]      2,  5,  6     -> 2
+    /// 2            [1, 4]      1,  6, 17     -> 2
+    /// ```
+    fn chain_model() -> Model {
+        tiny_model(&[&[1.0, 0.0], &[2.0, 1.0], &[1.0, 4.0]], &[], &[1.0, 1.0])
+    }
+
+    #[test]
+    fn next_token_is_the_argmax_of_the_logits() {
+        assert_eq!(chain_model().next_token(&[0]), 1);
+    }
+
+    /// The prediction comes from the last position. Reading the first row gives 1.
+    #[test]
+    fn next_token_reads_the_last_position() {
+        assert_eq!(chain_model().next_token(&[0, 1]), 2);
+    }
+
+    #[test]
+    #[should_panic]
+    fn next_token_of_no_ids_panics() {
+        chain_model().next_token(&[]);
+    }
+
+    /// 0 -> 1 -> 2 -> 2. Predicting every token from the prompt alone gives [0, 1, 1, 1].
+    #[test]
+    fn generate_appends_each_token_before_predicting_the_next() {
+        assert_eq!(chain_model().generate(&[0], 3), [0, 1, 2, 2]);
+    }
+
+    #[test]
+    fn generate_keeps_the_prompt_in_front() {
+        assert_eq!(chain_model().generate(&[1, 0], 1), [1, 0, 1]);
+    }
+
+    #[test]
+    fn generate_of_zero_new_tokens_returns_the_prompt() {
+        assert_eq!(chain_model().generate(&[0, 1], 0), [0, 1]);
+    }
+
+    /// `hidden · Eᵀ` with candle, on the embedding table upcast to f32.
+    fn reference_logits(dir: &PathBuf, hidden: &[f32]) -> Vec<f32> {
+        let device = Device::Cpu;
+        let tensors = unsafe {
+            candle_core::safetensors::MmapedSafetensors::new(dir.join("model.safetensors"))
+        }
+        .unwrap();
+        let weight = tensors
+            .load(EMBED_TOKENS, &device)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap();
+        let hidden = Tensor::from_slice(hidden, (1, hidden.len()), &device).unwrap();
+        hidden
+            .matmul(&weight.t().unwrap())
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1()
+            .unwrap()
+    }
+
+    /// The real vocabulary on a synthetic hidden row: one logit per token, same values.
+    #[tokio::test]
+    async fn logits_match_reference() {
+        let dir = model_dir().await;
+        let config = Config::from_dir(&dir).unwrap();
+        let mmap = mmap_model(&dir).unwrap();
+        let tensors = SafeTensors::deserialize(&mmap).unwrap();
+        let model = Model::from_safetensors(&tensors, &config).unwrap();
+
+        let hidden = wavy_input(1, config.hidden_size);
+        let logits = model.logits(&hidden);
+        assert_eq!(logits.len(), config.vocab_size);
+        assert_close(&logits, &reference_logits(&dir, &hidden), 1e-3);
+    }
+
+    /// End to end on the real model: the same next token as the candle reference.
+    #[tokio::test]
+    async fn next_token_matches_reference_on_prompt() {
+        let dir = model_dir().await;
+        let config = Config::from_dir(&dir).unwrap();
+        let ids = Tokenizer::from_dir(&dir)
+            .unwrap()
+            .encode("The capital of France is");
+        let mmap = mmap_model(&dir).unwrap();
+        let tensors = SafeTensors::deserialize(&mmap).unwrap();
+        let model = Model::from_safetensors(&tensors, &config).unwrap();
+
+        let hidden = reference_model(&dir, &ids, &config);
+        let last = &hidden[hidden.len() - config.hidden_size..];
+        let expected = argmax(&reference_logits(&dir, last));
+        assert_eq!(model.next_token(&ids), expected);
     }
 }
