@@ -17,6 +17,13 @@ serde_json = "1.0.154"
 fancy-regex = "0.20.0"
 memmap = "0.7.0"
 serde = "1.0.229"
+rustc-hash = "2.1.5"
 
 [dev-dependencies]
 tokenizers = "0.23.2"
+
+# Release speed with debug symbols, so profilers can show function names:
+#   cargo flamegraph --profile profiling -- -n 20
+[profile.profiling]
+inherits = "release"
+debug = true

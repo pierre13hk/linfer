@@ -24,3 +24,8 @@ target
 # Added by cargo
 
 /target
+
+# Profiling output (cargo flamegraph)
+flamegraph.svg
+cargo-flamegraph.trace
+cargo-flamegraph.stacks

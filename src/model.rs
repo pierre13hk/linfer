@@ -2,10 +2,15 @@ use anyhow::Ok;
 use candle_nn::embedding;
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
+use core::hash;
 use std::{fs::File, path::Path};
 
 use crate::error::Result;
 use crate::utils::{load_tensor};
+use crate::cache::KvCache;
+use std::sync::{LazyLock, Mutex};
+
+pub static CACHE_ME: LazyLock<Mutex<KvCache>> = LazyLock::new(|| Mutex::new(KvCache::new()));
 
 /// Hyperparameters from the model's `config.json`.
 #[derive(Debug, Serialize, Deserialize)]
@@ -97,10 +102,15 @@ impl RmsNorm {
 /// Dot product of two vectors of the same length.
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len(), "dot of vectors of different lengths");
+    let mut cache = CACHE_ME.lock().unwrap();
+    if let Some(value) = cache.get(a, b) {
+        return *value;
+    }
     let mut sum = 0.0;
     for i in 0..a.len() {
         sum += a[i] * b[i];
     }
+    cache.put(a, b, sum);
     sum
 }
 
@@ -455,6 +465,7 @@ fn extract_head(x: &[f32], row_width: usize, h: usize, head_dim: usize) -> Vec<f
 /// {prefix}.mlp.{gate,up,down}_proj.weight     mlp
 /// ```
 pub struct Decoder {
+    prefix: String,
     norm1: RmsNorm,
     norm2: RmsNorm,
     attention: Attention,
@@ -468,6 +479,7 @@ impl Decoder {
         let norm1 = format!("{prefix}.input_layernorm.weight");
         let norm2 = format!("{prefix}.post_attention_layernorm.weight");
         Ok(Self {
+            prefix: String::from(prefix),
             norm1: RmsNorm::from_safetensors(tensors, &norm1, config)?,
             norm2: RmsNorm::from_safetensors(tensors, &norm2, config)?,
             attention: Attention::from_safetensors(tensors, &format!("{prefix}.self_attn"), config)?,
@@ -480,6 +492,7 @@ impl Decoder {
     /// `rope` is handed to the attention unchanged: it has no weights, so one `Rope` is
     /// built once and shared by every layer.
     pub fn forward(&self, x: &[f32], rope: Option<&Rope>) -> Vec<f32> {
+        
         let norm1 = self.norm1.forward(x);
         let attention = self.attention.forward(&norm1, rope);
         let h: Vec<f32> = attention.iter().zip(x).map(|(a, b)| a + b).collect();

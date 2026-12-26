@@ -2,6 +2,7 @@ use crate::error::Result;
 use half::bf16;
 use safetensors::{Dtype, SafeTensors};
 
+
 pub fn load_tensor(tensors: &SafeTensors, tensor_name: &str) -> Result<Vec<Vec<f32>>> {
     let tensor = tensors
         .tensor(tensor_name)
