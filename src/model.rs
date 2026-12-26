@@ -1,3 +1,4 @@
+use anyhow::Ok;
 use candle_core::safetensors::load;
 use half::{bf16, vec};
 use safetensors::{Dtype, SafeTensors};
@@ -329,13 +330,31 @@ impl Rope {
 /// `o_proj`.
 pub struct Attention {
     // TODO: the four projections, and what you need to split rows into heads.
+    hidden_size: usize,
+    head_dim: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    o: Linear,
 }
 
 impl Attention {
     /// Loads `{prefix}.q_proj.weight`, `k_proj`, `v_proj` and `o_proj`,
     /// e.g. `prefix = "model.layers.0.self_attn"`. Head counts come from `config`.
     pub fn from_safetensors(tensors: &SafeTensors, prefix: &str, config: &Config) -> Result<Self> {
-        todo!("step 3")
+        let load = |proj: &str| Linear::from_safetensors(tensors, &format!("{prefix}.{proj}.weight"));
+        Ok(Attention{
+            hidden_size: config.hidden_size,
+            head_dim: config.hidden_size / config.num_attention_heads,
+            num_q_heads: config.num_attention_heads,
+            num_kv_heads: config.num_key_value_heads,
+            q: load("q_proj")?,
+            k: load("k_proj")?,
+            v: load("v_proj")?,
+            o: load("o_proj")?,
+        })
     }
 
     /// `x` is rows of `hidden_size`, flattened row-major. Same length as `x`.
@@ -344,8 +363,55 @@ impl Attention {
     /// the projections and before attending. v is never rotated. Passing `None` skips
     /// that, which is what lets step 3 be checked on its own.
     pub fn forward(&self, x: &[f32], rope: Option<&Rope>) -> Vec<f32> {
-        todo!("step 3: project, split into heads, attend per head, concat, o_proj")
+        let head_dim = self.head_dim;
+        let n = x.len() / self.hidden_size;
+
+        // Project: n rows each, heads side by side inside a row.
+        let q = self.q.forward(x); // rows of num_q_heads  * head_dim
+        let k = self.k.forward(x); // rows of num_kv_heads * head_dim
+        let v = self.v.forward(x); // rows of num_kv_heads * head_dim
+        let q_width = self.num_q_heads * head_dim;
+        let kv_width = self.num_kv_heads * head_dim;
+
+        // Each k/v head is shared by this many consecutive q heads.
+        let group_size = self.num_q_heads / self.num_kv_heads;
+
+        // n rows of hidden_size; head h writes into columns h * head_dim ..
+        let mut heads = vec![0.0; n * q_width];
+        for h in 0..self.num_q_heads {
+            let kv = h / group_size;
+            let mut q_h = extract_head(&q, q_width, h, head_dim);
+            let mut k_kv = extract_head(&k, kv_width, kv, head_dim);
+            let v_kv = extract_head(&v, kv_width, kv, head_dim);
+            if let Some(rope) = rope {
+                q_h = rope.forward(&q_h);
+                k_kv = rope.forward(&k_kv);
+            }
+            let out_h = attend(&q_h, &k_kv, &v_kv, head_dim, true);
+
+            // Put head h's row i back into row i of the combined buffer.
+            for i in 0..n {
+                let src = &out_h[i * head_dim..(i + 1) * head_dim];
+                let start = i * q_width + h * head_dim;
+                heads[start..start + head_dim].copy_from_slice(src);
+            }
+        }
+        self.o.forward(&heads)
     }
+}
+
+/// Pulls one head out of rows where the heads sit side by side.
+///
+/// `x` is rows of `row_width`; head `h` owns columns `h * head_dim .. (h + 1) * head_dim`
+/// of every row. Returns one row of `head_dim` per row of `x`.
+fn extract_head(x: &[f32], row_width: usize, h: usize, head_dim: usize) -> Vec<f32> {
+    let n = x.len() / row_width;
+    let mut res = Vec::<f32>::new();
+    for i in 0..n {
+        let start = i * row_width + h * head_dim;
+        res.extend_from_slice(&x[start..start + head_dim]);
+    }
+    res
 }
 
 #[cfg(test)]
