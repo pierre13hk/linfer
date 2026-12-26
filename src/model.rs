@@ -433,6 +433,60 @@ fn extract_head(x: &[f32], row_width: usize, h: usize, head_dim: usize) -> Vec<f
     res
 }
 
+// ---- Decoder layer ----
+
+/// One decoder layer: attention, then the MLP, each wrapped in a pre-norm residual.
+///
+/// ```text
+/// h   = x + attention(norm1(x))
+/// out = h + mlp(norm2(h))
+/// ```
+///
+/// Each sub-block reads a NORMED copy of the stream, and its result is added to the
+/// UN-NORMED stream. The MLP half works on `h`, the stream after attention, not on `x`.
+///
+/// Under `prefix` (e.g. `model.layers.0`) the tensors are:
+///
+/// ```text
+/// {prefix}.input_layernorm.weight             norm1
+/// {prefix}.self_attn.{q,k,v,o}_proj.weight    attention
+/// {prefix}.post_attention_layernorm.weight    norm2
+/// {prefix}.mlp.{gate,up,down}_proj.weight     mlp
+/// ```
+pub struct Decoder {
+    norm1: RmsNorm,
+    norm2: RmsNorm,
+    attention: Attention,
+    mlp: Mlp,
+}
+
+impl Decoder {
+    /// Loads the two norms, the attention and the MLP of one layer.
+    /// `prefix` has no trailing dot, e.g. `model.layers.0`.
+    pub fn from_safetensors(tensors: &SafeTensors, prefix: &str, config: &Config) -> Result<Self> {
+        let norm1 = format!("{prefix}.input_layernorm.weight");
+        let norm2 = format!("{prefix}.post_attention_layernorm.weight");
+        Ok(Self {
+            norm1: RmsNorm::from_safetensors(tensors, &norm1, config)?,
+            norm2: RmsNorm::from_safetensors(tensors, &norm2, config)?,
+            attention: Attention::from_safetensors(tensors, &format!("{prefix}.self_attn"), config)?,
+            mlp: Mlp::from_safetensors(tensors, &format!("{prefix}.mlp"))?,
+        })
+    }
+
+    /// `x` is rows of `hidden_size`, flattened row-major. Same length as `x`.
+    ///
+    /// `rope` is handed to the attention unchanged: it has no weights, so one `Rope` is
+    /// built once and shared by every layer.
+    pub fn forward(&self, x: &[f32], rope: Option<&Rope>) -> Vec<f32> {
+        let norm1 = self.norm1.forward(x);
+        let attention = self.attention.forward(&norm1, rope);
+        let h: Vec<f32> = attention.iter().zip(x).map(|(a, b)| a + b).collect();
+        let mlp = self.mlp.forward(&self.norm2.forward(&h));
+        h.iter().zip(mlp).map(|(a, b)| a + b).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1569,5 +1623,192 @@ mod tests {
         let x = wavy_input(3, config.hidden_size);
         let expected = reference_attention(&dir, &prefix, &x, &config, true);
         assert_close(&attention.forward(&x, Some(&rope)), &expected, 1e-3);
+    }
+
+    // ---- Decoder layer ----
+
+    const ZERO_2: &[&[f32]] = &[&[0.0, 0.0], &[0.0, 0.0]];
+
+    /// A 2 -> 1 -> 2 MLP whose down_proj is zero: it always outputs zeros.
+    const SILENT_MLP: [&[&[f32]]; 3] = [&[&[1.0, 1.0]], &[&[1.0, 1.0]], &[&[0.0], &[0.0]]];
+    /// gate, up and down are all the identity: `mlp(y) = silu(y) * y`, element by element.
+    const SQUARING_MLP: [&[&[f32]]; 3] = [IDENTITY_2, IDENTITY_2, IDENTITY_2];
+    /// q, k, v are the identity and o_proj is zero: it always outputs zeros.
+    const SILENT_ATTENTION: [&[&[f32]]; 4] = [IDENTITY_2, IDENTITY_2, IDENTITY_2, ZERO_2];
+    /// With one token this returns its input; with several it mixes the rows.
+    const IDENTITY_ATTENTION: [&[&[f32]]; 4] = [IDENTITY_2, IDENTITY_2, IDENTITY_2, IDENTITY_2];
+
+    /// A one-head Decoder built from an in-memory safetensors file, under the prefix
+    /// `layer`. `hidden_size` is `norm1.len()`. `attn` is q, k, v, o; `mlp` is gate, up, down.
+    fn tiny_decoder(
+        norm1: &[f32],
+        norm2: &[f32],
+        attn: [&[&[f32]]; 4],
+        mlp: [&[&[f32]]; 3],
+    ) -> Decoder {
+        fn bf16_bytes<'a>(values: impl Iterator<Item = &'a f32>) -> Vec<u8> {
+            values
+                .flat_map(|w| bf16::from_f32(*w).to_le_bytes())
+                .collect()
+        }
+        let mut named: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        for (name, weight) in [("input_layernorm", norm1), ("post_attention_layernorm", norm2)] {
+            let shape = vec![weight.len()];
+            named.push((format!("layer.{name}.weight"), shape, bf16_bytes(weight.iter())));
+        }
+        let attn_names = ["q_proj", "k_proj", "v_proj", "o_proj"].map(|p| format!("self_attn.{p}"));
+        let mlp_names = ["gate_proj", "up_proj", "down_proj"].map(|p| format!("mlp.{p}"));
+        let matrices = attn_names.iter().zip(attn).chain(mlp_names.iter().zip(mlp));
+        for (name, rows) in matrices {
+            let shape = vec![rows.len(), rows[0].len()];
+            let bytes = bf16_bytes(rows.iter().flat_map(|row| row.iter()));
+            named.push((format!("layer.{name}.weight"), shape, bytes));
+        }
+        let views = named.iter().map(|(name, shape, bytes)| {
+            let view = safetensors::tensor::TensorView::new(Dtype::BF16, shape.clone(), bytes);
+            (name.as_str(), view.unwrap())
+        });
+        let file = safetensors::serialize(views, None).unwrap();
+        let tensors = SafeTensors::deserialize(&file).unwrap();
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "hidden_size": norm1.len(), "vocab_size": 1, "num_hidden_layers": 1,
+            "num_attention_heads": 1, "num_key_value_heads": 1, "intermediate_size": 1,
+            "rms_norm_eps": 1e-5, "rope_theta": 10000.0, "tie_word_embeddings": true,
+        }))
+        .unwrap();
+        Decoder::from_safetensors(&tensors, "layer", &config).unwrap()
+    }
+
+    fn add_rows(a: &[f32], b: &[f32]) -> Vec<f32> {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(a, b)| a + b).collect()
+    }
+
+    /// What a layer with these weights must output, assembled from the blocks that
+    /// already have their own tests: `h = x + attn(norm1(x))`, `out = h + mlp(norm2(h))`.
+    fn decoder_from_blocks(
+        norm1: &[f32],
+        norm2: &[f32],
+        attn: [&[&[f32]]; 4],
+        [gate, up, down]: [&[&[f32]]; 3],
+        x: &[f32],
+        rope: Option<&Rope>,
+    ) -> Vec<f32> {
+        let attention = tiny_attention(attn, 1, 1);
+        let mlp = tiny_mlp(gate, up, down);
+        let h = add_rows(x, &attention.forward(&tiny_norm(norm1, 1e-5).forward(x), rope));
+        add_rows(&h, &mlp.forward(&tiny_norm(norm2, 1e-5).forward(&h)))
+    }
+
+    /// With both blocks outputting zeros, only the two residual additions are left.
+    #[test]
+    fn decoder_with_silent_blocks_returns_input() {
+        let decoder = tiny_decoder(&[1.0, 1.0], &[1.0, 1.0], SILENT_ATTENTION, SILENT_MLP);
+        let x = [3.0, 4.0, 1.0, -2.0];
+        assert_close(&decoder.forward(&x, None), &x, 1e-6);
+    }
+
+    /// One token attends to itself, so identity attention returns its input: norm1(x).
+    /// norm1([2, 2]) = [1, 1], and the layer outputs [2, 2] + [1, 1] = [3, 3].
+    /// Skipping the norm gives [4, 4]; adding to the normed x gives [2, 2]; no residual gives [1, 1].
+    #[test]
+    fn decoder_adds_attention_of_normed_input_to_raw_input() {
+        let decoder = tiny_decoder(&[1.0, 1.0], &[1.0, 1.0], IDENTITY_ATTENTION, SILENT_MLP);
+        assert_close(&decoder.forward(&[2.0, 2.0], None), &[3.0, 3.0], 1e-4);
+    }
+
+    /// Attention is silent, so h = x and the output is x + mlp(norm2(x)). The two norms
+    /// have different weights: using norm1 in front of the MLP gives another result.
+    #[test]
+    fn decoder_norms_the_mlp_input_with_the_second_norm() {
+        let (norm1, norm2) = ([1.0, 1.0], [2.0, 0.5]);
+        let decoder = tiny_decoder(&norm1, &norm2, SILENT_ATTENTION, SQUARING_MLP);
+        let x = [3.0, 4.0, 1.0, -2.0];
+        let expected = decoder_from_blocks(&norm1, &norm2, SILENT_ATTENTION, SQUARING_MLP, &x, None);
+        assert_close(&decoder.forward(&x, None), &expected, 1e-5);
+
+        let swapped = decoder_from_blocks(&norm2, &norm1, SILENT_ATTENTION, SQUARING_MLP, &x, None);
+        assert!(expected.iter().zip(&swapped).any(|(a, b)| (a - b).abs() > 1e-2));
+    }
+
+    /// Both blocks active: the MLP half must start from h, the stream after attention.
+    /// Feeding it x, or adding its result to x, gives another result.
+    #[test]
+    fn decoder_feeds_the_mlp_the_stream_after_attention() {
+        let (norm1, norm2) = ([1.0, 1.0], [2.0, 0.5]);
+        let decoder = tiny_decoder(&norm1, &norm2, IDENTITY_ATTENTION, SQUARING_MLP);
+        let x = [3.0, 4.0, 1.0, -2.0];
+        let expected =
+            decoder_from_blocks(&norm1, &norm2, IDENTITY_ATTENTION, SQUARING_MLP, &x, None);
+        assert_close(&decoder.forward(&x, None), &expected, 1e-5);
+    }
+
+    /// The layer hands `rope` to its attention, and the rotation changes the result.
+    #[test]
+    fn decoder_passes_rope_to_the_attention() {
+        let (norm1, norm2) = ([1.0, 1.0], [2.0, 0.5]);
+        let decoder = tiny_decoder(&norm1, &norm2, IDENTITY_ATTENTION, SQUARING_MLP);
+        let rope = Rope::new(2, 10000.0);
+        let x = [3.0, 4.0, 1.0, -2.0];
+        let blocks = |rope| {
+            decoder_from_blocks(&norm1, &norm2, IDENTITY_ATTENTION, SQUARING_MLP, &x, rope)
+        };
+        let expected = blocks(Some(&rope));
+        assert_close(&decoder.forward(&x, Some(&rope)), &expected, 1e-5);
+        assert!(expected.iter().zip(&blocks(None)).any(|(a, b)| (a - b).abs() > 1e-3));
+    }
+
+    #[test]
+    fn decoder_of_no_rows_is_empty() {
+        let decoder = tiny_decoder(&[1.0, 1.0], &[1.0, 1.0], IDENTITY_ATTENTION, SQUARING_MLP);
+        assert!(decoder.forward(&[], None).is_empty());
+    }
+
+    /// One layer written with the candle references of its four blocks, RoPE on.
+    fn reference_decoder(dir: &PathBuf, prefix: &str, x: &[f32], config: &Config) -> Vec<f32> {
+        let eps = config.rms_norm_eps;
+        let norm1 = format!("{prefix}.input_layernorm.weight");
+        let norm2 = format!("{prefix}.post_attention_layernorm.weight");
+        let normed = reference_rms_norm(dir, &norm1, x, eps);
+        let attention =
+            reference_attention(dir, &format!("{prefix}.self_attn"), &normed, config, true);
+        let h = add_rows(x, &attention);
+        let normed = reference_rms_norm(dir, &norm2, &h, eps);
+        add_rows(&h, &reference_mlp(dir, &format!("{prefix}.mlp"), &normed))
+    }
+
+    /// The first layer on its real input: the embedded prompt, not normed.
+    #[tokio::test]
+    async fn decoder_matches_reference_on_embedded_prompt() {
+        let dir = model_dir().await;
+        let (embedding, config) = ours(&dir);
+        let ids = Tokenizer::from_dir(&dir)
+            .unwrap()
+            .encode("The capital of France is");
+        let x = embedding.forward(&ids);
+        let mmap = mmap_model(&dir).unwrap();
+        let tensors = SafeTensors::deserialize(&mmap).unwrap();
+        let rope = Rope::new(config.hidden_size / config.num_attention_heads, config.rope_theta);
+
+        let prefix = "model.layers.0";
+        let decoder = Decoder::from_safetensors(&tensors, prefix, &config).unwrap();
+        let expected = reference_decoder(&dir, prefix, &x, &config);
+        assert_close(&decoder.forward(&x, Some(&rope)), &expected, 1e-3);
+    }
+
+    /// The last layer on a synthetic input: checks the prefix selects that layer's weights.
+    #[tokio::test]
+    async fn decoder_loads_last_layer_by_prefix() {
+        let dir = model_dir().await;
+        let config = Config::from_dir(&dir).unwrap();
+        let mmap = mmap_model(&dir).unwrap();
+        let tensors = SafeTensors::deserialize(&mmap).unwrap();
+        let rope = Rope::new(config.hidden_size / config.num_attention_heads, config.rope_theta);
+
+        let prefix = format!("model.layers.{}", config.num_hidden_layers - 1);
+        let decoder = Decoder::from_safetensors(&tensors, &prefix, &config).unwrap();
+        let x = wavy_input(3, config.hidden_size);
+        let expected = reference_decoder(&dir, &prefix, &x, &config);
+        assert_close(&decoder.forward(&x, Some(&rope)), &expected, 1e-3);
     }
 }
