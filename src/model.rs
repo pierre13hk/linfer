@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{fs::File, path::Path};
 
 use crate::error::Result;
-use crate::utils::{load_tensor};
+use crate::utils::{load_tensor, dot};
 use crate::cache::{KvCache, LayerCache};
 
 /// Hyperparameters from the model's `config.json`.
@@ -94,15 +94,7 @@ impl RmsNorm {
     }
 }
 
-/// Dot product of two vectors of the same length.
-pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len(), "dot of vectors of different lengths");
-    let mut sum = 0.0;
-    for i in 0..a.len() {
-        sum += a[i] * b[i];
-    }
-    sum
-}
+
 
 /// Bias-free linear projection: `y = x · Wᵀ`, weight stored `[out_features, in_features]`.
 ///
