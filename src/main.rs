@@ -40,13 +40,15 @@ fn dbg_model(model: &SafeTensors) {
 
 const DEFAULT_PROMPT: &str = "The capital of France is";
 const DEFAULT_MAX_NEW_TOKENS: usize = 20;
-const USAGE: &str = "usage: linfer [-n COUNT] [--tensors] [PROMPT...]
+const USAGE: &str = "usage: linfer [--model NAME] [-n COUNT] [--tensors] [PROMPT...]
 
-  PROMPT       text to continue (default: \"The capital of France is\")
-  -n COUNT     number of tokens to generate (default: 20)
-  --tensors    list the tensor names of the model file and exit";
+  PROMPT         text to continue (default: \"The capital of France is\")
+  --model NAME   Hugging Face model to run (default: HuggingFaceTB/SmolLM2-135M)
+  -n COUNT       number of tokens to generate (default: 20)
+  --tensors      list the tensor names of the model file and exit";
 
 struct Args {
+    model: String,
     prompt: String,
     max_new_tokens: usize,
     list_tensors: bool,
@@ -55,6 +57,7 @@ struct Args {
 fn parse_args() -> Result<Args> {
     let mut max_new_tokens = DEFAULT_MAX_NEW_TOKENS;
     let mut list_tensors = false;
+    let mut model = MODEL.to_string();
     let mut words = Vec::<String>::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -64,6 +67,7 @@ fn parse_args() -> Result<Args> {
                 std::process::exit(0);
             }
             "--tensors" => list_tensors = true,
+            "--model" => model = args.next().context("--model needs a name")?,
             "-n" => {
                 let count = args.next().context("-n needs a number")?;
                 max_new_tokens = count
@@ -80,6 +84,7 @@ fn parse_args() -> Result<Args> {
         words.join(" ")
     };
     Ok(Args {
+        model,
         prompt,
         max_new_tokens,
         list_tensors,
@@ -90,7 +95,7 @@ fn parse_args() -> Result<Args> {
 async fn main() -> Result<()> {
     let args = parse_args()?;
 
-    let path = download_model(MODEL).await?;
+    let path = download_model(&args.model).await?;
     let mmap = mmap_model(&path)?;
     let tensors = SafeTensors::deserialize(&mmap).context("reading model.safetensors")?;
     if args.list_tensors {
@@ -102,7 +107,7 @@ async fn main() -> Result<()> {
     let config = Config::from_dir(&path)?;
     let tokenizer = Tokenizer::from_dir(&path)?;
     let model = Model::from_safetensors(&tensors, &config)?;
-    eprintln!("loaded {MODEL} in {:.1?}", start.elapsed());
+    eprintln!("loaded {} in {:.1?}", args.model, start.elapsed());
 
     let ids = tokenizer.encode(&args.prompt);
     eprintln!("prompt: {} tokens, generating {}", ids.len(), args.max_new_tokens);

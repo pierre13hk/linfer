@@ -729,10 +729,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "only bf16")]
-    fn from_safetensors_rejects_non_bf16() {
-        let bytes = [0u8; 2 * 3 * 4];
-        let view = safetensors::tensor::TensorView::new(Dtype::F32, vec![2, 3], &bytes).unwrap();
+    fn from_safetensors_rejects_non_float_weights() {
+        let bytes = [0u8; 2 * 3 * 8];
+        let view = safetensors::tensor::TensorView::new(Dtype::I64, vec![2, 3], &bytes).unwrap();
         let file = safetensors::serialize([(EMBED_TOKENS, view)], None).unwrap();
         let tensors = SafeTensors::deserialize(&file).unwrap();
         let config: Config = serde_json::from_value(serde_json::json!({
@@ -741,7 +740,7 @@ mod tests {
             "rms_norm_eps": 1e-5, "rope_theta": 10000.0, "tie_word_embeddings": true,
         }))
         .unwrap();
-        let _ = Embedding::from_safetensors(&tensors, &config);
+        assert!(Embedding::from_safetensors(&tensors, &config).is_err());
     }
 
     #[tokio::test]
