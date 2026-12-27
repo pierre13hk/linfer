@@ -5,10 +5,7 @@ use std::{fs::File, path::Path};
 
 use crate::error::Result;
 use crate::utils::{load_tensor};
-use crate::cache::KvCache;
-use std::sync::{LazyLock, Mutex};
-
-pub static CACHE_ME: LazyLock<Mutex<KvCache>> = LazyLock::new(|| Mutex::new(KvCache::new()));
+use crate::cache::{KvCache, LayerCache};
 
 /// Hyperparameters from the model's `config.json`.
 #[derive(Debug, Serialize, Deserialize)]
@@ -100,15 +97,10 @@ impl RmsNorm {
 /// Dot product of two vectors of the same length.
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len(), "dot of vectors of different lengths");
-    let mut cache = CACHE_ME.lock().unwrap();
-    if let Some(value) = cache.get(a, b) {
-        return *value;
-    }
     let mut sum = 0.0;
     for i in 0..a.len() {
         sum += a[i] * b[i];
     }
-    cache.put(a, b, sum);
     sum
 }
 
@@ -236,17 +228,19 @@ pub fn softmax(x: &[f32], width: usize) -> Vec<f32> {
 
 /// Scaled dot-product attention for ONE head.
 ///
-/// `q`, `k` and `v` are each `n` rows of `head_dim`, flattened row-major; row `i` belongs
-/// to token `i`. Returns `n` rows of `head_dim`:
+/// `k` and `v` are each `n` rows of `head_dim`, flattened row-major; row `j` belongs to
+/// token `j`. `q` holds the queries of the LAST `m` of those tokens: all `n` of them
+/// without a cache, only the newest one with a cache. Returns `m` rows of `head_dim`:
 ///
 /// ```text
-/// scores[i][j]  = (q_i · k_j) / sqrt(head_dim)        [n, n]
+/// scores[i][j]  = (q_i · k_j) / sqrt(head_dim)        [m, n]
 /// weights[i]    = softmax(scores[i])                  each row sums to 1
-/// out_i         = sum_j weights[i][j] * v_j           [n, head_dim]
+/// out_i         = sum_j weights[i][j] * v_j           [m, head_dim]
 /// ```
 ///
-/// Step 2: when `causal` is true, token `i` may only look at tokens `j <= i`. Every
-/// `scores[i][j]` with `j > i` is replaced by `-inf` before the softmax.
+/// Step 2: when `causal` is true, a token may only look at itself and earlier tokens.
+/// Query `i` belongs to token `first_query + i`, so every `scores[i][j]` with
+/// `j > first_query + i` is replaced by `-inf` before the softmax.
 pub fn attend(q: &[f32], k: &[f32], v: &[f32], head_dim: usize, causal: bool) -> Vec<f32> {
     let q = q.to_vec();
     let k = k.to_vec();
@@ -254,15 +248,15 @@ pub fn attend(q: &[f32], k: &[f32], v: &[f32], head_dim: usize, causal: bool) ->
     let _weights = Vec::<f32>::new();
     let _scores = Vec::<f32>::new();
     let mut outs = Vec::<f32>::new();
-    // TOCACHE (6): with a cache, `q` is 1 row (the new token) but `k` and `v` hold every
-    // token so far. `n` is used below for both; the two `for j in 0..n` loops and the
-    // softmax width must use the number of KEYS, `k.len() / head_dim`, instead.
-    // Nothing is stored here: this function only has to accept the two different sizes.
-    let n = q.len() / head_dim;
-    for i in 0..n {
+    let n_queries = q.len() / head_dim;
+    let n_keys = k.len() / head_dim;
+    assert!(n_queries <= n_keys, "attend: more queries than keys");
+    // The queries are the last `n_queries` tokens: query `i` is token `first_query + i`.
+    let first_query = n_keys - n_queries;
+    for i in 0..n_queries {
         let mut row = Vec::<f32>::new();
-        for j in 0..n {
-            if causal && j > i {
+        for j in 0..n_keys {
+            if causal && j > first_query + i {
                 row.push(f32::NEG_INFINITY);
             } else {
                 let q_slice = &q[(i * head_dim)..(i * head_dim + head_dim)];
@@ -271,9 +265,9 @@ pub fn attend(q: &[f32], k: &[f32], v: &[f32], head_dim: usize, causal: bool) ->
                 row.push(res);
             }
         }
-        let weights_i = softmax(&row, n);
+        let weights_i = softmax(&row, n_keys);
         let mut out_i = vec![0.0; head_dim];
-        for j in 0..n {
+        for j in 0..n_keys {
             let w = weights_i[j];
             let v_j = &v[(j * head_dim)..(j * head_dim + head_dim)];
             for d in 0..head_dim {
@@ -311,9 +305,11 @@ impl Rope {
         Self { head_dim, theta }
     }
 
-    /// `x` is rows of `head_dim` for ONE head, flattened row-major; row `p` is the token
-    /// at position `p`. Same length as `x`.
-    pub fn forward(&self, x: &[f32]) -> Vec<f32> {
+    /// `x` is rows of `head_dim` for ONE head, flattened row-major; row `i` is the token
+    /// at position `position + i`. Same length as `x`.
+    ///
+    /// `position` is 0 when `x` starts at the beginning of the sequence.
+    pub fn forward(&self, x: &[f32], position: usize) -> Vec<f32> {
         let half_head_dim = self.head_dim / 2;
         let mut out = Vec::<f32>::new();
         let row_count = x.len() / self.head_dim;
@@ -323,11 +319,7 @@ impl Rope {
                 let x_coord = row[j];
                 let y_coord = row[j + half_head_dim];
                 let freq_j = self.theta.powf(-2.0 * (j as f64) / self.head_dim as f64);
-                // TOCACHE (5): `i` is the row index, used as the token's position. With a
-                // cache `x` is 1 row, so `i` is always 0. The real position (how many
-                // tokens are already cached) has to be passed in and used here.
-                // Nothing is stored here either.
-                let angle = i as f64 * freq_j;
+                let angle = (position + i) as f64 * freq_j;
                 // The angle is computed in f64 for precision; the rotation is done in f32.
                 let cos = angle.cos() as f32;
                 let sin = angle.sin() as f32;
@@ -398,14 +390,23 @@ impl Attention {
     /// Step 4: when `rope` is given, every head of q and of k is rotated with it after
     /// the projections and before attending. v is never rotated. Passing `None` skips
     /// that, which is what lets step 3 be checked on its own.
-    pub fn forward(&self, x: &[f32], rope: Option<&Rope>) -> Vec<f32> {
+    ///
+    /// `position` is the position of the first row of `x` in the sequence (0 when `x`
+    /// holds the whole sequence).
+    ///
+    /// With a `cache`, `x` holds only the tokens that were not fed yet. Their keys and
+    /// values are added to the cache, and they attend to every token stored in it.
+    pub fn forward(
+        &self,
+        x: &[f32],
+        rope: Option<&Rope>,
+        position: usize,
+        mut cache: Option<&mut LayerCache>,
+    ) -> Vec<f32> {
         let head_dim = self.head_dim;
         let n = x.len() / self.hidden_size;
 
         // Project: n rows each, heads side by side inside a row.
-        // TOCACHE (4a): these three lines stay. With a cache, `x` is 1 row (the new token),
-        // so each returns 1 row. `q` is used once below and thrown away. The new row of
-        // `k` and of `v` is what gets ADDED to this layer's cache (see 4b).
         let q = self.q.forward(x); // rows of num_q_heads  * head_dim
         let k = self.k.forward(x); // rows of num_kv_heads * head_dim
         let v = self.v.forward(x); // rows of num_kv_heads * head_dim
@@ -417,30 +418,36 @@ impl Attention {
 
         // n rows of hidden_size; head h writes into columns h * head_dim ..
         let mut heads = vec![0.0; n * q_width];
-        for h in 0..self.num_q_heads {
-            let kv = h / group_size;
-            let mut q_h = extract_head(&q, q_width, h, head_dim);
+        // Outer loop over the k/v heads, so each one is extracted and rotated ONCE, then
+        // shared by its `group_size` q heads.
+        for kv in 0..self.num_kv_heads {
             let mut k_kv = extract_head(&k, kv_width, kv, head_dim);
             let v_kv = extract_head(&v, kv_width, kv, head_dim);
             if let Some(rope) = rope {
-                q_h = rope.forward(&q_h);
-                k_kv = rope.forward(&k_kv);
+                k_kv = rope.forward(&k_kv, position);
             }
-            // TOCACHE (4b): THIS IS THE CACHE. Here `k_kv` (rotated) and `v_kv` are the new
-            // token's key and value for k/v head `kv`. Append them to the rows stored for
-            // that head by the earlier calls: stored_k[kv] += k_kv, stored_v[kv] += v_kv.
-            // (Do it once per k/v head, not once per q head: 3 q heads share each one.)
-            //
-            // TOCACHE (4c): then attend with the 1-row `q_h` against ALL the stored rows,
-            // not just the new one: attend(&q_h, &stored_k[kv], &stored_v[kv], head_dim, false).
-            // No causal mask: the newest token may look at everything stored.
-            let out_h = attend(&q_h, &k_kv, &v_kv, head_dim, true);
+            // With a cache: store the new rows, then attend to everything stored.
+            if let Some(cache) = cache.as_deref_mut() {
+                cache.append(kv, &k_kv, &v_kv);
+            }
+            let (keys, values) = match cache.as_deref() {
+                Some(cache) => (cache.k(kv), cache.v(kv)),
+                None => (&k_kv[..], &v_kv[..]),
+            };
 
-            // Put head h's row i back into row i of the combined buffer.
-            for i in 0..n {
-                let src = &out_h[i * head_dim..(i + 1) * head_dim];
-                let start = i * q_width + h * head_dim;
-                heads[start..start + head_dim].copy_from_slice(src);
+            for h in kv * group_size..(kv + 1) * group_size {
+                let mut q_h = extract_head(&q, q_width, h, head_dim);
+                if let Some(rope) = rope {
+                    q_h = rope.forward(&q_h, position);
+                }
+                let out_h = attend(&q_h, keys, values, head_dim, true);
+
+                // Put head h's row i back into row i of the combined buffer.
+                for i in 0..n {
+                    let src = &out_h[i * head_dim..(i + 1) * head_dim];
+                    let start = i * q_width + h * head_dim;
+                    heads[start..start + head_dim].copy_from_slice(src);
+                }
             }
         }
         self.o.forward(&heads)
@@ -505,14 +512,18 @@ impl Decoder {
     /// `x` is rows of `hidden_size`, flattened row-major. Same length as `x`.
     ///
     /// `rope` is handed to the attention unchanged: it has no weights, so one `Rope` is
-    /// built once and shared by every layer.
-    pub fn forward(&self, x: &[f32], rope: Option<&Rope>) -> Vec<f32> {
-        
-        // TOCACHE (3): with a cache, `x` is 1 row. norm1, norm2, mlp and the two additions
-        // work row by row, so those lines do not change at all. Only the attention call
-        // changes: it also receives this layer's cache and the token's position.
+    /// built once and shared by every layer. `position` is the position of the first
+    /// row of `x` in the sequence, and `cache` is this layer's k/v store; both are also
+    /// handed to the attention unchanged.
+    pub fn forward(
+        &self,
+        x: &[f32],
+        rope: Option<&Rope>,
+        position: usize,
+        cache: Option<&mut LayerCache>,
+    ) -> Vec<f32> {
         let norm1 = self.norm1.forward(x);
-        let attention = self.attention.forward(&norm1, rope);
+        let attention = self.attention.forward(&norm1, rope, position, cache);
         let h: Vec<f32> = attention.iter().zip(x).map(|(a, b)| a + b).collect();
         let mlp = self.mlp.forward(&self.norm2.forward(&h));
         h.iter().zip(mlp).map(|(a, b)| a + b).collect()
@@ -544,13 +555,31 @@ impl Model {
         })
     }
 
+    /// One row of `hidden_size` per id, for a whole sequence. No cache.
+    #[allow(dead_code)] // the uncached reference: only the tests call it
     pub fn forward(&self, ids: &[u32]) -> Vec<f32> {
-        // TOCACHE (2): with a cache, this embeds ONE id (the new token), so `x` is 1 row.
-        // Each layer has its own stored k and v, so layer `i` is handed cache number `i`,
-        // plus the position of the token (= how many tokens were fed before this one).
+        self.run(ids, 0, None)
+    }
+
+    /// Same rows as [`Model::forward`], but only for the NEW `ids`: the tokens fed by
+    /// earlier calls are remembered in `cache`. `position` is how many tokens were fed
+    /// before these ones.
+    pub fn forward_cached(&self, ids: &[u32], position: usize, cache: &mut KvCache) -> Vec<f32> {
+        self.run(ids, position, Some(cache))
+    }
+
+    /// An empty cache of the right shape for this model.
+    pub fn new_cache(&self) -> KvCache {
+        let num_kv_heads = self.decoders.first().map_or(0, |d| d.attention.num_kv_heads);
+        KvCache::new(self.decoders.len(), num_kv_heads)
+    }
+
+    fn run(&self, ids: &[u32], position: usize, mut cache: Option<&mut KvCache>) -> Vec<f32> {
         let mut x = self.embedding.forward(ids);
-        for layer in &self.decoders {
-            x = layer.forward(&x, Some(&self.rope));
+        for (i, layer) in self.decoders.iter().enumerate() {
+            // Layer `i` gets store number `i`.
+            let layer_cache = cache.as_deref_mut().map(|cache| cache.layer(i));
+            x = layer.forward(&x, Some(&self.rope), position, layer_cache);
         }
         self.rms.forward(&x)
     }
@@ -575,6 +604,7 @@ impl Model {
     /// Runs [`Model::forward`], takes the LAST row of the result (the position that
     /// predicts what comes next), and returns the [`argmax`] of its [`Model::logits`].
     /// Panics if `ids` is empty.
+    #[allow(dead_code)] // the uncached reference: only the tests call it
     pub fn next_token(&self, ids: &[u32]) -> u32 {
         let hidden = self.forward(ids);
         // One row per id, so the row width is the total length over the number of ids.
@@ -583,19 +613,25 @@ impl Model {
         argmax(&self.logits(last_row))
     }
 
-    /// Extends `ids` by `max_new_tokens` tokens, one [`Model::next_token`] at a time.
+    /// Extends `ids` by `max_new_tokens` tokens, picking each one like [`Model::next_token`].
     ///
     /// Each new token is appended before predicting the following one. Returns the
     /// prompt ids followed by the new ones: `ids.len() + max_new_tokens` ids.
+    ///
+    /// The prompt goes through the model once, which fills a k/v cache. After that only
+    /// the newest token is fed at each step.
     pub fn generate(&self, ids: &[u32], max_new_tokens: usize) -> Vec<u32> {
-        // TOCACHE (1): the cache is created HERE, empty, once per call: one k store and
-        // one v store per layer. It lives for the whole loop.
-        // First the prompt ids are fed one by one, which fills it. Then each iteration
-        // feeds only the newest id; today `next_token` re-runs every id from scratch.
         let mut ids = ids.to_vec();
+        let mut cache = self.new_cache();
+        let hidden_size = self.rms.weights.len();
+        // How many ids the model has seen: none at first, then all but the newest.
+        let mut fed = 0;
         for _ in 0..max_new_tokens {
-            let next = self.next_token(&ids);
-            ids.push(next);
+            let hidden = self.forward_cached(&ids[fed..], fed, &mut cache);
+            fed = ids.len();
+            // The last row predicts what comes next.
+            let last_row = &hidden[hidden.len() - hidden_size..];
+            ids.push(argmax(&self.logits(last_row)));
         }
         ids
     }
@@ -1579,7 +1615,7 @@ mod tests {
         let v: &[&[f32]] = &[&[1.0, 2.0], &[3.0, 4.0]];
         let o: &[&[f32]] = &[&[0.0, 1.0], &[1.0, 0.0]];
         let attention = tiny_attention([IDENTITY_2, IDENTITY_2, v, o], 1, 1);
-        assert_close(&attention.forward(&[1.0, 1.0], None), &[7.0, 3.0], 1e-6);
+        assert_close(&attention.forward(&[1.0, 1.0], None, 0, None), &[7.0, 3.0], 1e-6);
     }
 
     /// 4 q heads over 2 k/v heads, head_dim = 1. v = [5, 7], and each v head serves two
@@ -1588,7 +1624,7 @@ mod tests {
     fn attention_shares_each_kv_head_across_consecutive_q_heads() {
         let kv: &[&[f32]] = &[&[1.0, 0.0, 0.0, 0.0], &[0.0, 1.0, 0.0, 0.0]];
         let attention = tiny_attention([IDENTITY_4, kv, kv, IDENTITY_4], 4, 2);
-        let out = attention.forward(&[5.0, 7.0, 0.0, 0.0], None);
+        let out = attention.forward(&[5.0, 7.0, 0.0, 0.0], None, 0, None);
         assert_close(&out, &[5.0, 5.0, 7.0, 7.0], 1e-6);
     }
 
@@ -1600,14 +1636,14 @@ mod tests {
     fn attention_heads_attend_independently() {
         let first_only: &[&[f32]] = &[&[1.0, 0.0], &[0.0, 0.0]];
         let attention = tiny_attention([first_only, first_only, IDENTITY_2, IDENTITY_2], 2, 2);
-        let out = attention.forward(&[0.0, 2.0, 20.0, 4.0], None);
+        let out = attention.forward(&[0.0, 2.0, 20.0, 4.0], None, 0, None);
         assert_close(&out, &[0.0, 2.0, 20.0, 3.0], 1e-6);
     }
 
     #[test]
     fn attention_of_no_rows_is_empty() {
         let attention = tiny_attention([IDENTITY_2; 4], 1, 1);
-        assert!(attention.forward(&[], None).is_empty());
+        assert!(attention.forward(&[], None, 0, None).is_empty());
     }
 
     /// The first layer's real attention input: embed -> input_layernorm on the prompt.
@@ -1633,7 +1669,7 @@ mod tests {
 
         let prefix = "model.layers.0.self_attn";
         let attention = Attention::from_safetensors(&tensors, prefix, &config).unwrap();
-        let out = attention.forward(&x, None);
+        let out = attention.forward(&x, None, 0, None);
         assert_eq!(out.len(), x.len());
         let expected = reference_attention(&dir, prefix, &x, &config, false);
         assert_close(&out, &expected, 1e-3);
@@ -1644,14 +1680,14 @@ mod tests {
     #[test]
     fn rope_leaves_position_zero_unchanged() {
         let rope = Rope::new(4, 10000.0);
-        assert_close(&rope.forward(&[1.0, 2.0, 3.0, 4.0]), &[1.0, 2.0, 3.0, 4.0], 1e-6);
+        assert_close(&rope.forward(&[1.0, 2.0, 3.0, 4.0], 0), &[1.0, 2.0, 3.0, 4.0], 1e-6);
     }
 
     /// head_dim = 2 is a single pair with freq 1: position p turns (1, 0) by p radians.
     #[test]
     fn rope_turns_first_pair_one_radian_per_position() {
         let rope = Rope::new(2, 10000.0);
-        let out = rope.forward(&[1.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
+        let out = rope.forward(&[1.0, 0.0, 1.0, 0.0, 1.0, 0.0], 0);
         let expected = [1.0, 0.0, 1f32.cos(), 1f32.sin(), 2f32.cos(), 2f32.sin()];
         assert_close(&out, &expected, 1e-6);
     }
@@ -1660,7 +1696,7 @@ mod tests {
     #[test]
     fn rope_pairs_dimension_j_with_j_plus_half() {
         let rope = Rope::new(4, 10000.0);
-        let out = rope.forward(&[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        let out = rope.forward(&[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], 0);
         assert_close(&out[4..], &[1f32.cos(), 0.0, 1f32.sin(), 0.0], 1e-6);
     }
 
@@ -1668,7 +1704,7 @@ mod tests {
     #[test]
     fn rope_turns_later_pairs_more_slowly() {
         let rope = Rope::new(4, 100.0);
-        let out = rope.forward(&[0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let out = rope.forward(&[0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0);
         assert_close(&out[4..], &[0.0, 0.1f32.cos(), 0.0, 0.1f32.sin()], 1e-6);
     }
 
@@ -1676,7 +1712,7 @@ mod tests {
     #[test]
     fn rope_preserves_the_norm_of_each_row() {
         let x = wavy_input(5, 8);
-        let out = Rope::new(8, 10000.0).forward(&x);
+        let out = Rope::new(8, 10000.0).forward(&x, 0);
         let norm = |row: &[f32]| row.iter().map(|v| v * v).sum::<f32>().sqrt();
         for (row, rotated) in x.chunks_exact(8).zip(out.chunks_exact(8)) {
             assert!((norm(row) - norm(rotated)).abs() < 1e-5);
@@ -1688,8 +1724,8 @@ mod tests {
     #[test]
     fn rope_dot_product_depends_only_on_relative_position() {
         let rope = Rope::new(4, 100.0);
-        let q = rope.forward(&[[0.5, -1.0, 2.0, 0.3]; 4].concat());
-        let k = rope.forward(&[[1.5, 0.7, -0.2, 1.0]; 4].concat());
+        let q = rope.forward(&[[0.5, -1.0, 2.0, 0.3]; 4].concat(), 0);
+        let k = rope.forward(&[[1.5, 0.7, -0.2, 1.0]; 4].concat(), 0);
         let dot = |i: usize, j: usize| -> f32 {
             (0..4).map(|d| q[i * 4 + d] * k[j * 4 + d]).sum()
         };
@@ -1699,7 +1735,7 @@ mod tests {
 
     #[test]
     fn rope_of_no_rows_is_empty() {
-        assert!(Rope::new(4, 10000.0).forward(&[]).is_empty());
+        assert!(Rope::new(4, 10000.0).forward(&[], 0).is_empty());
     }
 
     #[tokio::test]
@@ -1716,7 +1752,7 @@ mod tests {
             .unwrap()
             .to_vec1()
             .unwrap();
-        let out = Rope::new(head_dim, config.rope_theta).forward(&x);
+        let out = Rope::new(head_dim, config.rope_theta).forward(&x, 0);
         assert_close(&out, &expected, 1e-5);
     }
 
@@ -1731,7 +1767,7 @@ mod tests {
 
         let prefix = "model.layers.0.self_attn";
         let attention = Attention::from_safetensors(&tensors, prefix, &config).unwrap();
-        let out = attention.forward(&x, Some(&rope));
+        let out = attention.forward(&x, Some(&rope), 0, None);
         let expected = reference_attention(&dir, prefix, &x, &config, true);
         assert_close(&out, &expected, 1e-3);
 
@@ -1753,7 +1789,7 @@ mod tests {
         let attention = Attention::from_safetensors(&tensors, &prefix, &config).unwrap();
         let x = wavy_input(3, config.hidden_size);
         let expected = reference_attention(&dir, &prefix, &x, &config, true);
-        assert_close(&attention.forward(&x, Some(&rope)), &expected, 1e-3);
+        assert_close(&attention.forward(&x, Some(&rope), 0, None), &expected, 1e-3);
     }
 
     // ---- Decoder layer ----
@@ -1827,7 +1863,7 @@ mod tests {
     ) -> Vec<f32> {
         let attention = tiny_attention(attn, 1, 1);
         let mlp = tiny_mlp(gate, up, down);
-        let h = add_rows(x, &attention.forward(&tiny_norm(norm1, 1e-5).forward(x), rope));
+        let h = add_rows(x, &attention.forward(&tiny_norm(norm1, 1e-5).forward(x), rope, 0, None));
         add_rows(&h, &mlp.forward(&tiny_norm(norm2, 1e-5).forward(&h)))
     }
 
@@ -1836,7 +1872,7 @@ mod tests {
     fn decoder_with_silent_blocks_returns_input() {
         let decoder = tiny_decoder(&[1.0, 1.0], &[1.0, 1.0], SILENT_ATTENTION, SILENT_MLP);
         let x = [3.0, 4.0, 1.0, -2.0];
-        assert_close(&decoder.forward(&x, None), &x, 1e-6);
+        assert_close(&decoder.forward(&x, None, 0, None), &x, 1e-6);
     }
 
     /// One token attends to itself, so identity attention returns its input: norm1(x).
@@ -1845,7 +1881,7 @@ mod tests {
     #[test]
     fn decoder_adds_attention_of_normed_input_to_raw_input() {
         let decoder = tiny_decoder(&[1.0, 1.0], &[1.0, 1.0], IDENTITY_ATTENTION, SILENT_MLP);
-        assert_close(&decoder.forward(&[2.0, 2.0], None), &[3.0, 3.0], 1e-4);
+        assert_close(&decoder.forward(&[2.0, 2.0], None, 0, None), &[3.0, 3.0], 1e-4);
     }
 
     /// Attention is silent, so h = x and the output is x + mlp(norm2(x)). The two norms
@@ -1856,7 +1892,7 @@ mod tests {
         let decoder = tiny_decoder(&norm1, &norm2, SILENT_ATTENTION, SQUARING_MLP);
         let x = [3.0, 4.0, 1.0, -2.0];
         let expected = decoder_from_blocks(&norm1, &norm2, SILENT_ATTENTION, SQUARING_MLP, &x, None);
-        assert_close(&decoder.forward(&x, None), &expected, 1e-5);
+        assert_close(&decoder.forward(&x, None, 0, None), &expected, 1e-5);
 
         let swapped = decoder_from_blocks(&norm2, &norm1, SILENT_ATTENTION, SQUARING_MLP, &x, None);
         assert!(expected.iter().zip(&swapped).any(|(a, b)| (a - b).abs() > 1e-2));
@@ -1871,7 +1907,7 @@ mod tests {
         let x = [3.0, 4.0, 1.0, -2.0];
         let expected =
             decoder_from_blocks(&norm1, &norm2, IDENTITY_ATTENTION, SQUARING_MLP, &x, None);
-        assert_close(&decoder.forward(&x, None), &expected, 1e-5);
+        assert_close(&decoder.forward(&x, None, 0, None), &expected, 1e-5);
     }
 
     /// The layer hands `rope` to its attention, and the rotation changes the result.
@@ -1885,14 +1921,14 @@ mod tests {
             decoder_from_blocks(&norm1, &norm2, IDENTITY_ATTENTION, SQUARING_MLP, &x, rope)
         };
         let expected = blocks(Some(&rope));
-        assert_close(&decoder.forward(&x, Some(&rope)), &expected, 1e-5);
+        assert_close(&decoder.forward(&x, Some(&rope), 0, None), &expected, 1e-5);
         assert!(expected.iter().zip(&blocks(None)).any(|(a, b)| (a - b).abs() > 1e-3));
     }
 
     #[test]
     fn decoder_of_no_rows_is_empty() {
         let decoder = tiny_decoder(&[1.0, 1.0], &[1.0, 1.0], IDENTITY_ATTENTION, SQUARING_MLP);
-        assert!(decoder.forward(&[], None).is_empty());
+        assert!(decoder.forward(&[], None, 0, None).is_empty());
     }
 
     /// One layer written with the candle references of its four blocks, RoPE on.
@@ -1924,7 +1960,7 @@ mod tests {
         let prefix = "model.layers.0";
         let decoder = Decoder::from_safetensors(&tensors, prefix, &config).unwrap();
         let expected = reference_decoder(&dir, prefix, &x, &config);
-        assert_close(&decoder.forward(&x, Some(&rope)), &expected, 1e-3);
+        assert_close(&decoder.forward(&x, Some(&rope), 0, None), &expected, 1e-3);
     }
 
     /// The last layer on a synthetic input: checks the prefix selects that layer's weights.
@@ -1940,7 +1976,7 @@ mod tests {
         let decoder = Decoder::from_safetensors(&tensors, &prefix, &config).unwrap();
         let x = wavy_input(3, config.hidden_size);
         let expected = reference_decoder(&dir, &prefix, &x, &config);
-        assert_close(&decoder.forward(&x, Some(&rope)), &expected, 1e-3);
+        assert_close(&decoder.forward(&x, Some(&rope), 0, None), &expected, 1e-3);
     }
 
     // ---- Model ----
@@ -2209,4 +2245,72 @@ mod tests {
         let expected = argmax(&reference_logits(&dir, last));
         assert_eq!(model.next_token(&ids), expected);
     }
+
+    // ---- Ready for a cache: positions and "fewer queries than keys" ----
+
+    #[test]
+    fn rope_position_shifts_the_rows() {
+        // Row 1 of a sequence starting at 0 is the same token as row 0 of one starting at 1.
+        let rope = Rope::new(4, 100.0);
+        let rows = [0.5, -1.0, 2.0, 0.3, 1.5, 0.7, -0.2, 1.0];
+        let together = rope.forward(&rows, 0);
+        let alone = rope.forward(&rows[4..], 1);
+        assert_close(&alone, &together[4..], 1e-6);
+    }
+
+    #[test]
+    fn attend_newest_query_alone_matches_last_row_of_full_run() {
+        // What a cache does: only the newest token's query, against every key and value.
+        let q = [0.3, -1.0, 2.0, 0.5, -0.7, 1.1];
+        let k = [1.0, 0.2, -0.4, 0.9, 0.6, -1.3];
+        let v = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let full = attend(&q, &k, &v, 2, true);
+        let newest = attend(&q[4..], &k, &v, 2, true);
+        assert_close(&newest, &full[4..], 1e-6);
+    }
+
+    // ---- K/V cache ----
+
+    /// Feeding the ids one at a time through a cache gives the same rows as one
+    /// uncached run over the whole sequence.
+    #[test]
+    fn forward_cached_one_id_at_a_time_matches_forward() {
+        let model = tiny_model(TINY_EMBEDDINGS, &[LAYER_A, LAYER_B], &[1.0, 2.0]);
+        let ids = [0, 1, 2, 1];
+        let mut cache = model.new_cache();
+        let mut rows = Vec::new();
+        for (position, id) in ids.iter().enumerate() {
+            rows.extend(model.forward_cached(&[*id], position, &mut cache));
+        }
+        assert_close(&rows, &model.forward(&ids), 1e-5);
+    }
+
+    /// A prompt fed in one go, then one more id: same rows again.
+    #[test]
+    fn forward_cached_prompt_then_one_id_matches_forward() {
+        let model = tiny_model(TINY_EMBEDDINGS, &[LAYER_A, LAYER_B], &[1.0, 2.0]);
+        let mut cache = model.new_cache();
+        let mut rows = model.forward_cached(&[2, 0, 1], 0, &mut cache);
+        rows.extend(model.forward_cached(&[2], 3, &mut cache));
+        assert_close(&rows, &model.forward(&[2, 0, 1, 2]), 1e-5);
+    }
+
+    /// The real model: cached generation picks the same tokens as re-running
+    /// everything from scratch for each one.
+    #[tokio::test]
+    async fn generate_matches_uncached_next_token_loop() {
+        let dir = model_dir().await;
+        let config = Config::from_dir(&dir).unwrap();
+        let mmap = mmap_model(&dir).unwrap();
+        let tensors = SafeTensors::deserialize(&mmap).unwrap();
+        let model = Model::from_safetensors(&tensors, &config).unwrap();
+        let prompt = Tokenizer::from_dir(&dir).unwrap().encode("The capital of France is");
+
+        let mut expected = prompt.clone();
+        for _ in 0..3 {
+            expected.push(model.next_token(&expected));
+        }
+        assert_eq!(model.generate(&prompt, 3), expected);
+    }
 }
+
