@@ -67,6 +67,7 @@ impl Tokenizer {
         })
     }
 
+    #[allow(dead_code)]
     pub fn vocab_size(&self) -> usize {
         self.vocab.len()
     }

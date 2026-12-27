@@ -1,8 +1,6 @@
 use anyhow::Ok;
-use candle_nn::embedding;
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
-use core::hash;
 use std::{fs::File, path::Path};
 
 use crate::error::Result;
@@ -256,6 +254,10 @@ pub fn attend(q: &[f32], k: &[f32], v: &[f32], head_dim: usize, causal: bool) ->
     let _weights = Vec::<f32>::new();
     let _scores = Vec::<f32>::new();
     let mut outs = Vec::<f32>::new();
+    // TOCACHE (6): with a cache, `q` is 1 row (the new token) but `k` and `v` hold every
+    // token so far. `n` is used below for both; the two `for j in 0..n` loops and the
+    // softmax width must use the number of KEYS, `k.len() / head_dim`, instead.
+    // Nothing is stored here: this function only has to accept the two different sizes.
     let n = q.len() / head_dim;
     for i in 0..n {
         let mut row = Vec::<f32>::new();
@@ -321,6 +323,10 @@ impl Rope {
                 let x_coord = row[j];
                 let y_coord = row[j + half_head_dim];
                 let freq_j = self.theta.powf(-2.0 * (j as f64) / self.head_dim as f64);
+                // TOCACHE (5): `i` is the row index, used as the token's position. With a
+                // cache `x` is 1 row, so `i` is always 0. The real position (how many
+                // tokens are already cached) has to be passed in and used here.
+                // Nothing is stored here either.
                 let angle = i as f64 * freq_j;
                 // The angle is computed in f64 for precision; the rotation is done in f32.
                 let cos = angle.cos() as f32;
@@ -397,6 +403,9 @@ impl Attention {
         let n = x.len() / self.hidden_size;
 
         // Project: n rows each, heads side by side inside a row.
+        // TOCACHE (4a): these three lines stay. With a cache, `x` is 1 row (the new token),
+        // so each returns 1 row. `q` is used once below and thrown away. The new row of
+        // `k` and of `v` is what gets ADDED to this layer's cache (see 4b).
         let q = self.q.forward(x); // rows of num_q_heads  * head_dim
         let k = self.k.forward(x); // rows of num_kv_heads * head_dim
         let v = self.v.forward(x); // rows of num_kv_heads * head_dim
@@ -417,6 +426,14 @@ impl Attention {
                 q_h = rope.forward(&q_h);
                 k_kv = rope.forward(&k_kv);
             }
+            // TOCACHE (4b): THIS IS THE CACHE. Here `k_kv` (rotated) and `v_kv` are the new
+            // token's key and value for k/v head `kv`. Append them to the rows stored for
+            // that head by the earlier calls: stored_k[kv] += k_kv, stored_v[kv] += v_kv.
+            // (Do it once per k/v head, not once per q head: 3 q heads share each one.)
+            //
+            // TOCACHE (4c): then attend with the 1-row `q_h` against ALL the stored rows,
+            // not just the new one: attend(&q_h, &stored_k[kv], &stored_v[kv], head_dim, false).
+            // No causal mask: the newest token may look at everything stored.
             let out_h = attend(&q_h, &k_kv, &v_kv, head_dim, true);
 
             // Put head h's row i back into row i of the combined buffer.
@@ -465,7 +482,6 @@ fn extract_head(x: &[f32], row_width: usize, h: usize, head_dim: usize) -> Vec<f
 /// {prefix}.mlp.{gate,up,down}_proj.weight     mlp
 /// ```
 pub struct Decoder {
-    prefix: String,
     norm1: RmsNorm,
     norm2: RmsNorm,
     attention: Attention,
@@ -479,7 +495,6 @@ impl Decoder {
         let norm1 = format!("{prefix}.input_layernorm.weight");
         let norm2 = format!("{prefix}.post_attention_layernorm.weight");
         Ok(Self {
-            prefix: String::from(prefix),
             norm1: RmsNorm::from_safetensors(tensors, &norm1, config)?,
             norm2: RmsNorm::from_safetensors(tensors, &norm2, config)?,
             attention: Attention::from_safetensors(tensors, &format!("{prefix}.self_attn"), config)?,
@@ -493,6 +508,9 @@ impl Decoder {
     /// built once and shared by every layer.
     pub fn forward(&self, x: &[f32], rope: Option<&Rope>) -> Vec<f32> {
         
+        // TOCACHE (3): with a cache, `x` is 1 row. norm1, norm2, mlp and the two additions
+        // work row by row, so those lines do not change at all. Only the attention call
+        // changes: it also receives this layer's cache and the token's position.
         let norm1 = self.norm1.forward(x);
         let attention = self.attention.forward(&norm1, rope);
         let h: Vec<f32> = attention.iter().zip(x).map(|(a, b)| a + b).collect();
@@ -527,6 +545,9 @@ impl Model {
     }
 
     pub fn forward(&self, ids: &[u32]) -> Vec<f32> {
+        // TOCACHE (2): with a cache, this embeds ONE id (the new token), so `x` is 1 row.
+        // Each layer has its own stored k and v, so layer `i` is handed cache number `i`,
+        // plus the position of the token (= how many tokens were fed before this one).
         let mut x = self.embedding.forward(ids);
         for layer in &self.decoders {
             x = layer.forward(&x, Some(&self.rope));
@@ -543,9 +564,8 @@ impl Model {
     /// weight: `logits[t] = hidden · embedding_row_t`.
     pub fn logits(&self, hidden: &[f32]) -> Vec<f32> {
         let mut dots = Vec::<f32>::new();
-        let mut max_index = -1;
         for token_embedding in &self.embedding.lookup_table {
-            dots.push(dot(hidden, &token_embedding));
+            dots.push(dot(hidden, token_embedding));
         }
         dots
     }
@@ -568,8 +588,12 @@ impl Model {
     /// Each new token is appended before predicting the following one. Returns the
     /// prompt ids followed by the new ones: `ids.len() + max_new_tokens` ids.
     pub fn generate(&self, ids: &[u32], max_new_tokens: usize) -> Vec<u32> {
+        // TOCACHE (1): the cache is created HERE, empty, once per call: one k store and
+        // one v store per layer. It lives for the whole loop.
+        // First the prompt ids are fed one by one, which fills it. Then each iteration
+        // feeds only the newest id; today `next_token` re-runs every id from scratch.
         let mut ids = ids.to_vec();
-        for i in 0..max_new_tokens {
+        for _ in 0..max_new_tokens {
             let next = self.next_token(&ids);
             ids.push(next);
         }
@@ -580,7 +604,7 @@ impl Model {
 /// Index of the largest value of `x`, as a token id. The first one wins a tie.
 /// Panics if `x` is empty.
 pub fn argmax(x: &[f32]) -> u32 {
-    if x.len() == 0 {
+    if x.is_empty() {
         panic!()
     }
     let mut max = x[0];

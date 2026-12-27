@@ -13,8 +13,8 @@ pub fn load_tensor(tensors: &SafeTensors, tensor_name: &str) -> Result<Vec<Vec<f
     let tensor_data = tensor.data();
     let tensor_shape = tensor.shape();
     // todo, manage different shaped tensors other than [1, x], [2, x]?
-    let mut vocab_sz = 1;
-    let mut hidden_sz = tensor_shape[0];
+    let vocab_sz;
+    let hidden_sz;
     if tensor_shape.len()  == 1 {
         vocab_sz = 1;
         hidden_sz = tensor_shape[0];
