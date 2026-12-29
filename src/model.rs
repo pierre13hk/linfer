@@ -1,4 +1,5 @@
 use anyhow::Ok;
+use candle_nn::kv_cache;
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 use std::{fs::File, path::Path};
@@ -237,8 +238,6 @@ pub fn attend(q: &[f32], k: &[f32], v: &[f32], head_dim: usize, causal: bool) ->
     let q = q.to_vec();
     let k = k.to_vec();
     let head_dim_sqrt = (head_dim as f32).sqrt();
-    let _weights = Vec::<f32>::new();
-    let _scores = Vec::<f32>::new();
     let mut outs = Vec::<f32>::new();
     let n_queries = q.len() / head_dim;
     let n_keys = k.len() / head_dim;
@@ -388,6 +387,16 @@ impl Attention {
     ///
     /// With a `cache`, `x` holds only the tokens that were not fed yet. Their keys and
     /// values are added to the cache, and they attend to every token stored in it.
+    /// 1: x through each linear layer
+    /// 2. Loop over the 3 k/v heads. For k/v head kv, cut its columns out of k and v with extract_head. This gives k_kv and v_kv, each n rows of 64.
+    /// 3. Rotate the keys. Apply RoPE to k_kv, starting at position. v_kv is never rotated.
+    /// 4. Cache. If there is a cache, append k_kv and v_kv to the rows stored for this layer and head, then use all the stored rows as the keys and values. Without a cache, the keys and values are just k_kv and v_kv.
+    /// 5. Loop over the 3 q heads that share this k/v head. Those are heads kv * 3 .. (kv + 1) * 3. For each q head h:
+    /// - Cut its columns out of q, giving q_h: n rows of 64.
+    /// - Rotate q_h with RoPE, same position.
+    /// - Call attend(q_h, keys, values, 64, causal = true), which returns n rows of 64.
+    /// - Copy that result into columns h * 64 .. of a combined buffer of n rows of 576.
+    /// 6. Output projection. Once all 9 heads have w
     pub fn forward(
         &self,
         x: &[f32],
@@ -395,50 +404,40 @@ impl Attention {
         position: usize,
         mut cache: Option<&mut LayerCache>,
     ) -> Vec<f32> {
-        let head_dim = self.head_dim;
+        let q = self.q.forward(x);
+        let k = self.k.forward(x);
+        let v = self.v.forward(x);
+
         let n = x.len() / self.hidden_size;
-
-        // Project: n rows each, heads side by side inside a row.
-        let q = self.q.forward(x); // rows of num_q_heads  * head_dim
-        let k = self.k.forward(x); // rows of num_kv_heads * head_dim
-        let v = self.v.forward(x); // rows of num_kv_heads * head_dim
-        let q_width = self.num_q_heads * head_dim;
-        let kv_width = self.num_kv_heads * head_dim;
-
-        // Each k/v head is shared by this many consecutive q heads.
+        let q_width = self.num_q_heads * self.head_dim;
         let group_size = self.num_q_heads / self.num_kv_heads;
-
-        // n rows of hidden_size; head h writes into columns h * head_dim ..
         let mut heads = vec![0.0; n * q_width];
-        // Outer loop over the k/v heads, so each one is extracted and rotated ONCE, then
-        // shared by its `group_size` q heads.
-        for kv in 0..self.num_kv_heads {
-            let mut k_kv = extract_head(&k, kv_width, kv, head_dim);
-            let v_kv = extract_head(&v, kv_width, kv, head_dim);
-            if let Some(rope) = rope {
-                k_kv = rope.forward(&k_kv, position);
-            }
-            // With a cache: store the new rows, then attend to everything stored.
-            if let Some(cache) = cache.as_deref_mut() {
-                cache.append(kv, &k_kv, &v_kv);
-            }
-            let (keys, values) = match cache.as_deref() {
-                Some(cache) => (cache.k(kv), cache.v(kv)),
-                None => (&k_kv[..], &v_kv[..]),
-            };
 
-            for h in kv * group_size..(kv + 1) * group_size {
-                let mut q_h = extract_head(&q, q_width, h, head_dim);
+        let kv_head_width = self.num_kv_heads * self.head_dim;
+        for h in 0..self.num_kv_heads {
+            let mut k_head = extract_head(&k, kv_head_width, h, self.head_dim);
+            let mut v_head = extract_head(&v, kv_head_width, h, self.head_dim);
+            if let Some(rope) = rope {
+                k_head = rope.forward(&k_head, position);
+            }
+            if let Some(cache) = cache.as_deref_mut() {
+                cache.append(h, &k_head, &v_head);
+            }
+            if let Some(cache) = cache.as_deref_mut() {
+                k_head = cache.k(h).to_vec();
+                v_head = cache.v(h ).to_vec();
+            }
+            for q_head_idx in  h * group_size..(h + 1) * group_size {
+                let mut q_h = extract_head(&q, q_width, q_head_idx, self.head_dim);
                 if let Some(rope) = rope {
                     q_h = rope.forward(&q_h, position);
                 }
-                let out_h = attend(&q_h, keys, values, head_dim, true);
 
-                // Put head h's row i back into row i of the combined buffer.
+                let out = attend(&q_h, &k_head, &v_head, self.head_dim, true);
                 for i in 0..n {
-                    let src = &out_h[i * head_dim..(i + 1) * head_dim];
-                    let start = i * q_width + h * head_dim;
-                    heads[start..start + head_dim].copy_from_slice(src);
+                    let src = &out[i * self.head_dim..(i + 1) * self.head_dim];
+                    let start = i * q_width + q_head_idx * self.head_dim;
+                    heads[start..start + self.head_dim].copy_from_slice(src);
                 }
             }
         }
